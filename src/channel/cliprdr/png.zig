@@ -449,3 +449,169 @@ pub fn encodePng(gpa: Allocator, img: c.Image) c.Error![]u8 {
     try appendChunk(gpa, &out, "IEND", "");
     return out.toOwnedSlice(gpa);
 }
+
+/// A zlib stream of `raw`, compressed or in stored blocks; caller frees.
+fn zlibForTest(gpa: Allocator, raw: []const u8, compress: bool) ![]u8 {
+    var z: std.Io.Writer.Allocating = try .initCapacity(gpa, raw.len + 64);
+    defer z.deinit();
+    if (compress) {
+        const window = try gpa.alloc(u8, flate.max_window_len);
+        defer gpa.free(window);
+        const comp = try gpa.create(flate.Compress);
+        defer gpa.destroy(comp);
+        comp.* = try flate.Compress.init(&z.writer, window, .zlib, .fastest);
+        try comp.writer.writeAll(raw);
+        try comp.finish();
+        return z.toOwnedSlice();
+    }
+    try z.writer.writeAll(&.{ 0x78, 0x01 });
+    var off: usize = 0;
+    while (true) {
+        const n = @min(raw.len - off, 0xFFFF);
+        const last = off + n == raw.len;
+        try z.writer.writeByte(@intFromBool(last));
+        try z.writer.writeInt(u16, @intCast(n), .little);
+        try z.writer.writeInt(u16, ~@as(u16, @intCast(n)), .little);
+        try z.writer.writeAll(raw[off..][0..n]);
+        off += n;
+        if (last) break;
+    }
+    try z.writer.writeInt(u32, std.hash.Adler32.hash(raw), .big);
+    return z.toOwnedSlice();
+}
+
+/// A random datastream for `decodePng` to refuse or decode: chunks framed right around random
+/// headers, palettes, transparency and image data, mostly in a valid order.
+fn randomPng(gpa: Allocator, rnd: std.Random, out: *std.ArrayList(u8)) !void {
+    const combos = [_][2]u8{ .{ 0, 1 }, .{ 0, 2 }, .{ 0, 4 }, .{ 0, 8 }, .{ 0, 16 }, .{ 3, 1 }, .{ 3, 2 }, .{ 3, 4 }, .{ 3, 8 }, .{ 2, 8 }, .{ 2, 16 }, .{ 4, 8 }, .{ 4, 16 }, .{ 6, 8 }, .{ 6, 16 } };
+    const combo = combos[rnd.uintLessThan(usize, combos.len)];
+    var ih: Ihdr = .{ .width = 1 + rnd.uintLessThan(u32, 40), .height = 1 + rnd.uintLessThan(u32, 40), .ctype = combo[0], .depth = combo[1], .interlace = rnd.boolean() };
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], ih.width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], ih.height, .big);
+    ihdr[8..13].* = .{ ih.depth, ih.ctype, 0, 0, @intFromBool(ih.interlace) };
+    // Now and then a header out of range: size, depth, type, methods or interlace.
+    if (rnd.uintLessThan(u8, 16) == 0) ihdr[rnd.uintLessThan(usize, 13)] = rnd.int(u8);
+    ih = parseIhdr(&ihdr) catch ih;
+    try out.appendSlice(gpa, &c.png_signature);
+    try appendChunk(gpa, out, "IHDR", &ihdr);
+
+    // Image data of the size the header implies, now and then not; filter types 0-4, now and
+    // then not.
+    const want: usize = @intCast(@min(rawLen(ih), 1 << 16)); // a corrupt header can ask for 512 MB
+    const raw = try gpa.alloc(u8, if (rnd.uintLessThan(u8, 16) == 0) rnd.uintAtMost(usize, want + 2) else want);
+    defer gpa.free(raw);
+    rnd.bytes(raw);
+    const bad_filters = rnd.uintLessThan(u8, 16) == 0;
+    var pos: usize = 0;
+    for (passes(ih)) |p| {
+        const pw = passDim(ih.width, p.x0, p.dx);
+        const ph = passDim(ih.height, p.y0, p.dy);
+        if (pw == 0) continue;
+        for (0..ph) |_| {
+            if (pos < raw.len and !bad_filters) raw[pos] = rnd.uintAtMost(u8, 4);
+            pos += 1 + @as(usize, @intCast(ih.rowBytes(pw)));
+        }
+    }
+    // Palette entries for every index mostly; small palettes leave some out of range.
+    var palette: [3 * 256]u8 = undefined;
+    rnd.bytes(&palette);
+    const entries: usize = if (rnd.uintLessThan(u8, 8) == 0) 1 + rnd.uintLessThan(usize, 256) else 256;
+    const z = try zlibForTest(gpa, raw, rnd.uintLessThan(u8, 8) == 0);
+    defer gpa.free(z);
+
+    // Chunks in a valid order, now and then one out of place (or unknown and critical).
+    const stray_at: ?usize = if (rnd.uintLessThan(u8, 8) == 0) rnd.uintLessThan(usize, 6) else null;
+    var chunk: [300]u8 = undefined;
+    for (0..6) |step| {
+        if (stray_at == step) {
+            const n = rnd.uintLessThan(usize, 64);
+            rnd.bytes(chunk[0..n]);
+            const stray = [_]*const [4]u8{ "IHDR", "PLTE", "tRNS", "IDAT", "IEND", "QQQQ" };
+            try appendChunk(gpa, out, stray[rnd.uintLessThan(usize, stray.len)], chunk[0..n]);
+        }
+        switch (step) {
+            // A palette image needs PLTE; others may carry one as a suggestion.
+            0 => if ((ih.ctype == 3 and rnd.uintLessThan(u8, 16) != 0) or rnd.uintLessThan(u8, 4) == 0) {
+                if (rnd.uintLessThan(u8, 8) == 0) {
+                    const n = rnd.uintLessThan(usize, chunk.len);
+                    rnd.bytes(chunk[0..n]);
+                    try appendChunk(gpa, out, "PLTE", chunk[0..n]);
+                } else try appendChunk(gpa, out, "PLTE", palette[0 .. 3 * entries]);
+            },
+            1 => if (rnd.boolean()) {
+                const n: usize = if (rnd.uintLessThan(u8, 8) == 0) rnd.uintLessThan(usize, chunk.len) else switch (ih.ctype) {
+                    0 => 2,
+                    2 => 6,
+                    else => rnd.uintAtMost(usize, entries),
+                };
+                rnd.bytes(chunk[0..n]);
+                try appendChunk(gpa, out, "tRNS", chunk[0..n]);
+            },
+            2, 4 => if (rnd.uintLessThan(u8, 4) == 0) {
+                const n = rnd.uintLessThan(usize, 64);
+                rnd.bytes(chunk[0..n]);
+                var typ: [4]u8 = undefined;
+                for (&typ) |*b| b.* = 'a' + rnd.uintLessThan(u8, 26);
+                try appendChunk(gpa, out, &typ, chunk[0..n]);
+            },
+            3 => {
+                // One to four IDATs.
+                var at: usize = 0;
+                for (0..3) |_| if (at < z.len and rnd.boolean()) {
+                    const n = rnd.uintLessThan(usize, z.len - at);
+                    try appendChunk(gpa, out, "IDAT", z[at..][0..n]);
+                    at += n;
+                };
+                try appendChunk(gpa, out, "IDAT", z[at..]);
+            },
+            else => if (rnd.uintLessThan(u8, 16) != 0) try appendChunk(gpa, out, "IEND", ""),
+        }
+    }
+}
+
+test "fuzz: random, mutated and garbage PNGs are refused or decoded, never a crash" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x504e_47f0);
+    const rnd = prng.random();
+    var png: std.ArrayList(u8) = .empty;
+    defer png.deinit(gpa);
+    var decoded: usize = 0;
+    const runs = 5_000;
+    for (0..runs) |_| {
+        png.clearRetainingCapacity();
+        switch (rnd.uintLessThan(u8, 8)) {
+            0 => {
+                // Garbage behind a signature: only the chunk scanner sees it.
+                try png.appendSlice(gpa, &c.png_signature);
+                const n = rnd.uintLessThan(usize, 512);
+                try png.resize(gpa, 8 + n);
+                rnd.bytes(png.items[8..]);
+            },
+            1, 2 => {
+                // Bit flips anywhere, CRCs then mostly right again: corrupt headers and data.
+                try randomPng(gpa, rnd, &png);
+                for (0..1 + rnd.uintLessThan(usize, 4)) |_| png.items[rnd.uintLessThan(usize, png.items.len)] ^= @as(u8, 1) << rnd.int(u3);
+                if (rnd.uintLessThan(u8, 4) != 0) fixCrcs(png.items);
+            },
+            else => try randomPng(gpa, rnd, &png),
+        }
+        const img = decodePng(gpa, png.items) catch continue;
+        defer img.deinit(gpa);
+        decoded += 1;
+        try std.testing.expectEqual(@as(usize, img.width) * img.height * 4, img.rgba.len);
+    }
+    // Many get past the chunk scanner and zlib to the pixels (45% with this seed).
+    try std.testing.expect(decoded > runs / 4);
+}
+
+/// Recomputes the CRC of every chunk whose framing still holds.
+fn fixCrcs(png: []u8) void {
+    var pos: usize = 8;
+    while (png.len >= pos + 12) {
+        const len = std.mem.readInt(u32, png[pos..][0..4], .big);
+        if (len > png.len - pos - 12) return;
+        std.mem.writeInt(u32, png[pos + 8 + len ..][0..4], Crc32.hash(png[pos + 4 ..][0 .. 4 + len]), .big);
+        pos += 12 + len;
+    }
+}

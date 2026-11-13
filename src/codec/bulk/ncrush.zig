@@ -431,3 +431,40 @@ test "compressor round trips through the decoder, slides and flushes" {
         try std.testing.expectEqualSlices(u8, buf[0..n], try d.decompress(r.data, r.flags));
     }
 }
+
+test "fuzz: random and corrupted packets under any flags are refused or decoded, never a crash" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x6001_f022);
+    const rnd = prng.random();
+    var c = try Compressor.init(gpa);
+    defer c.deinit(gpa);
+    var d = try Decoder.init(gpa);
+    defer d.deinit(gpa);
+    var plain: [9000]u8 = undefined;
+    var pkt: [9000 + 64]u8 = undefined;
+    for (0..5_000) |_| {
+        var n = rnd.uintLessThan(usize, plain.len);
+        var flags: u8 = 0;
+        if (rnd.boolean()) {
+            // A real packet, then bit flips and maybe a cut: these get past the first codes.
+            n = @max(n, 1);
+            for (plain[0..n], 0..) |*b, k| b.* = if (rnd.boolean()) rnd.int(u8) else @truncate(k / 7);
+            const r = c.compress(plain[0..n]);
+            n = r.data.len;
+            @memcpy(pkt[0..n], r.data);
+            flags = r.flags;
+            if (n > 0) for (0..rnd.uintAtMost(usize, 4)) |_| {
+                pkt[rnd.uintLessThan(usize, n)] ^= @as(u8, 1) << rnd.int(u3);
+            };
+            if (rnd.uintLessThan(u8, 4) == 0) n = rnd.uintAtMost(usize, n);
+        } else rnd.bytes(pkt[0..n]);
+        // Mostly compressed; front and flush in any combination, the real ones or not.
+        if (rnd.uintLessThan(u8, 4) == 0) flags = rnd.int(u8);
+        if (rnd.uintLessThan(u8, 8) != 0) flags |= bulk.packet_compressed;
+        const out = d.decompress(pkt[0..n], flags) catch |err| switch (err) {
+            error.BadData => continue,
+            else => return err,
+        };
+        if (flags & bulk.packet_compressed == 0) try std.testing.expectEqual(n, out.len);
+    }
+}
