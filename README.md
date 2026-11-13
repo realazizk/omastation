@@ -29,7 +29,6 @@ No permission prompts, no second desktop, no unlocked screen glowing at your des
 ```sh
 git clone https://github.com/realazizk/omastation
 cd omastation/packaging/omastation && makepkg -si
-cd ../hyprland && makepkg -si                            # the smooth pointer; log out and in after
 omastation passwd                                        # your Linux login password
 sudo systemctl enable --now omastation-helper@$(id -u)   # fences the desk's input
 systemctl --user enable --now omastation                 # the server
@@ -37,9 +36,6 @@ sudo ufw allow omastation                                # port 3389, TCP and UD
 ```
 
 Then connect from any RDP client with your Linux user name and password.
-
-`packaging/hyprland` is Arch's Hyprland plus omastation's cursor fix. Without it the pointer is
-painted into the picture; Arch's next Hyprland update replaces it.
 
 ## License
 

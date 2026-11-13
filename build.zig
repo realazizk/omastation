@@ -89,6 +89,28 @@ pub fn build(b: *std.Build) void {
     capbench_step.dependOn(&b.addInstallArtifact(capbench, .{}).step);
     capbench_step.dependOn(&run_capbench.step);
 
+    // `zig build cursorprobe -- --output NAME`: every image the compositor's cursor capture gives
+    // (src/cursorprobe.zig); run it against a nested compositor and change the cursor there.
+    const cursorprobe = b.addExecutable(.{
+        .name = "omastation-cursorprobe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cursorprobe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "omastation", .module = lib_mod },
+                .{ .name = "c", .module = c_mod },
+            },
+        }),
+    });
+    for (system_libs) |l| cursorprobe.root_module.linkSystemLibrary(l, .{});
+    const run_cursorprobe = b.addRunArtifact(cursorprobe);
+    run_cursorprobe.addPassthruArgs();
+    const cursorprobe_step = b.step("cursorprobe", "Print the cursor images WAYLAND_DISPLAY's cursor capture gives");
+    cursorprobe_step.dependOn(&b.addInstallArtifact(cursorprobe, .{}).step);
+    cursorprobe_step.dependOn(&run_cursorprobe.step);
+
     const test_filters = b.option([]const []const u8, "test-filter", "unit tests: only those whose name contains this") orelse &.{};
     const lib_tests = b.addTest(.{ .root_module = lib_mod, .filters = test_filters });
     const test_step = b.step("test", "Run unit tests");
