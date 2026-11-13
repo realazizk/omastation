@@ -241,7 +241,6 @@ pub const CF_ENHMETAFILE: u32 = 14;
 pub const CF_HDROP: u32 = 15;
 pub const CF_LOCALE: u32 = 16;
 pub const CF_DIBV5: u32 = 17;
-pub const registered_format_first: u32 = 0xC000;
 
 pub const name_html_format = "HTML Format";
 pub const name_file_group_descriptor_w = "FileGroupDescriptorW";
@@ -1497,11 +1496,17 @@ fn freeFormats(gpa: Allocator, formats: []Format) void {
     gpa.free(formats);
 }
 
-/// Standard formats are known by ID, registered ones by name (1.3.1.2).
+/// Registered formats are known by name, whatever their ID: the peer's OS picks it (1.3.1.2),
+/// and only Windows picks from 0xC000 up (the Windows App on macOS does not). Any other
+/// format by its standard ID.
 const FormatKind = enum { unicode_text, ansi_text, oem_text, dib, dibv5, png, html, file_list, concealed, other };
 
 fn kindOf(f: Format) FormatKind {
-    if (f.id < registered_format_first) return switch (f.id) {
+    if (std.mem.eql(u8, f.name, name_html_format)) return .html;
+    if (std.mem.eql(u8, f.name, name_png)) return .png;
+    if (std.mem.eql(u8, f.name, name_file_group_descriptor_w)) return .file_list;
+    if (std.mem.eql(u8, f.name, name_exclude_from_monitor)) return .concealed;
+    return switch (f.id) {
         CF_UNICODETEXT => .unicode_text,
         CF_TEXT => .ansi_text,
         CF_OEMTEXT => .oem_text,
@@ -1509,11 +1514,6 @@ fn kindOf(f: Format) FormatKind {
         CF_DIBV5 => .dibv5,
         else => .other,
     };
-    if (std.mem.eql(u8, f.name, name_html_format)) return .html;
-    if (std.mem.eql(u8, f.name, name_png)) return .png;
-    if (std.mem.eql(u8, f.name, name_file_group_descriptor_w)) return .file_list;
-    if (std.mem.eql(u8, f.name, name_exclude_from_monitor)) return .concealed;
-    return .other;
 }
 
 /// Mime types compare case-insensitively (RFC 2045 5.1).
@@ -1700,4 +1700,45 @@ test "with CB_CAN_LOCK_CLIPDATA a File Contents Request is served by its lock on
     try std.testing.expectEqual(@as(u32, 2), (try t.send(encodeUnlockClipdata, .{2})).unlock);
     try std.testing.expect(try t.contents(2) == .none);
     try std.testing.expect(try t.failed());
+}
+
+test "registered formats are known by name whatever their ID (the Windows App on macOS)" {
+    const gpa = std.testing.allocator;
+    var t = try TestPeer.init(freerdp_flags);
+    defer t.deinit();
+    // IDs a non-Windows peer picked: below Windows' 0xC000 registered range.
+    const formats = [_]Format{
+        .{ .id = CF_UNICODETEXT },
+        .{ .id = 0x31, .name = name_html_format },
+        .{ .id = 0x32, .name = name_png },
+        .{ .id = 0x33, .name = name_file_group_descriptor_w },
+        .{ .id = 0x34, .name = name_exclude_from_monitor },
+        .{ .id = 0x35, .name = "NSStringPboardType" },
+    };
+    const ev = try t.send(encodeFormatList, .{ &formats, NameEncoding.long });
+    const remote = ev.remote_formats;
+    try std.testing.expectEqual(formats.len, remote.len);
+    const offers = try offersForRemoteFormats(gpa, remote, t.s.negotiatedFlags());
+    defer gpa.free(offers);
+    var want: std.ArrayList(MimeOffer) = .empty;
+    defer want.deinit(gpa);
+    for (text_mimes) |m| try want.append(gpa, .{ .mime = m, .format_id = CF_UNICODETEXT });
+    try want.appendSlice(gpa, &.{
+        .{ .mime = mime_html, .format_id = 0x31 },
+        .{ .mime = mime_png, .format_id = 0x32 },
+        .{ .mime = mime_uri_list, .format_id = 0x33 },
+        .{ .mime = mime_gnome_copied_files, .format_id = 0x33 },
+        .{ .mime = mime_password_hint, .format_id = 0x34 },
+    });
+    try std.testing.expectEqualDeep(want.items, offers);
+    // Their data converts by name too.
+    const cf_html = try convertToRemote(gpa, remote[1], mime_html, "<b>hi</b>");
+    defer gpa.free(cf_html);
+    const html = try convertFromRemote(gpa, remote[1], mime_html, cf_html);
+    defer gpa.free(html);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<b>hi</b>") != null);
+    try std.testing.expectEqualStrings("image/png", mimeForFormat(remote[2], &.{ mime_bmp, mime_png }).?);
+    try std.testing.expectEqual(null, mimeForFormat(remote[5], &.{mime_text_plain}));
+    // A standard ID stays standard without a name of ours.
+    try std.testing.expectEqualStrings(mime_text_utf8, mimeForFormat(.{ .id = CF_UNICODETEXT, .name = "UnicodeText" }, &.{mime_text_utf8}).?);
 }
