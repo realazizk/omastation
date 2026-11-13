@@ -170,22 +170,15 @@ pub const Encoder = struct {
             if (!ok) return unsupported("same-view references (ref_pic_list_modification)");
             e.need_idr = true; // the client never saw the probe frames
         } else if (opts.conversion == .fused) {
-            const full = e.fusedFullRange() catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => false,
-            };
-            if (full) {
-                e.need_idr = true; // the client never saw the probe frame
-            } else {
-                // MS-RDPEGFX 3.3.8.3.1 requires full range; radeonsi's EFC emits studio range.
-                log.warn("{s}: fused RGB->NV12 conversion is not full range, using vpp", .{e.vendor});
+            if (try fusedFallback(e.fusedFullRange())) |why| {
+                log.warn("{s}: fused RGB->NV12 conversion {s}, using vpp", .{ e.vendor, why });
                 e.releaseVa();
                 e.hdr.deinit(gpa);
                 var vpp = opts;
                 vpp.conversion = .vpp;
                 e = fresh(gpa, vpp, geo, dev);
                 try e.setup();
-            }
+            } else e.need_idr = true; // the client never saw the probe frame
         }
         log.debug("{s} ({s}): {d}x{d} (coded {d}x{d}) {t} level {d}, {t} {d} kbit/s, conversion {t}", .{
             e.node,       e.vendor,        opts.width,        opts.height,         geo.codedWidth(),  geo.codedHeight(),
@@ -213,6 +206,17 @@ pub const Encoder = struct {
             .vendor = vendorOf(dpy),
             .bitrate = opts.bitrate,
         };
+    }
+
+    /// Why `fusedFullRange`'s outcome rules the fused conversion out (null: it is used).
+    fn fusedFallback(probe: Error!bool) Error!?[]const u8 {
+        const full = probe catch |err| return switch (err) {
+            error.OutOfMemory => err,
+            error.Unsupported => "is not supported by the encoder",
+            else => "failed",
+        };
+        // MS-RDPEGFX 3.3.8.3.1 requires full range; radeonsi's EFC emits studio range.
+        return if (full) null else "is not full range";
     }
 
     /// Encodes a half black, half white frame and checks the NV12 output is full range.
@@ -488,7 +492,7 @@ pub const Encoder = struct {
             var pp = pipelineParams(src, if (region) |*r| r else null);
             pp.additional_outputs = &additional;
             pp.num_additional_outputs = 1;
-            try bufs.add(c.VAProcPipelineParameterBufferType, std.mem.asBytes(&pp));
+            try fusedBufferStatus(try bufs.create(c.VAProcPipelineParameterBufferType, std.mem.asBytes(&pp)));
         }
         if (idr) try bufs.add(c.VAEncSequenceParameterBufferType, std.mem.asBytes(&self.seqParams()));
         if (idr or self.rc_dirty) try self.addRateControl(&bufs);
@@ -1064,11 +1068,18 @@ const BufList = struct {
     n: usize = 0,
 
     fn add(l: *BufList, kind: c_int, data: []const u8) Error!void {
+        try vaCheck(try l.create(kind, data), "vaCreateBuffer");
+    }
+
+    /// vaCreateBuffer's status, for a caller to tell a refused type from a failure.
+    fn create(l: *BufList, kind: c_int, data: []const u8) Error!c.VAStatus {
         if (l.n == l.ids.len) return error.Vaapi;
         var id: c.VABufferID = c.VA_INVALID_ID;
-        try vaCheck(c.vaCreateBuffer(l.dpy, l.ctx, @intCast(kind), @intCast(data.len), 1, @constCast(data.ptr), &id), "vaCreateBuffer");
+        const st = c.vaCreateBuffer(l.dpy, l.ctx, @intCast(kind), @intCast(data.len), 1, @constCast(data.ptr), &id);
+        if (st != c.VA_STATUS_SUCCESS) return st;
         l.ids[l.n] = id;
         l.n += 1;
+        return st;
     }
 
     fn destroy(l: *BufList) void {
@@ -1087,6 +1098,13 @@ fn createSurfaces(dpy: c.VADisplay, rt_format: c_int, fourcc: c_int, w: u32, h: 
 }
 
 var next_instance = std.atomic.Value(u64).init(1);
+
+/// The fused conversion's buffer in the encode context: drivers without the conversion (iHD)
+/// refuse its type. A capability, error.Unsupported, which init's probe turns into vpp.
+fn fusedBufferStatus(st: c.VAStatus) Error!void {
+    if (st == c.VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE) return error.Unsupported;
+    return vaCheck(st, "vaCreateBuffer(fused conversion)");
+}
 
 fn vaCheck(st: c.VAStatus, what: []const u8) Error!void {
     if (st == c.VA_STATUS_SUCCESS) return;
@@ -1197,6 +1215,16 @@ const testing = std.testing;
 fn haveGpu() bool {
     for (&render_nodes) |n| if (c.access(n.ptr, c.R_OK | c.W_OK) == 0) return true;
     return false;
+}
+
+test "fused conversion: a refused buffer type, a failure or studio range fall back to vpp" {
+    try testing.expectError(error.Unsupported, fusedBufferStatus(c.VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE));
+    try fusedBufferStatus(c.VA_STATUS_SUCCESS);
+    try testing.expectEqualStrings("is not supported by the encoder", (try Encoder.fusedFallback(error.Unsupported)).?);
+    try testing.expectEqualStrings("failed", (try Encoder.fusedFallback(error.Vaapi)).?);
+    try testing.expectEqualStrings("is not full range", (try Encoder.fusedFallback(false)).?);
+    try testing.expectEqual(null, try Encoder.fusedFallback(true));
+    try testing.expectError(error.OutOfMemory, Encoder.fusedFallback(error.OutOfMemory));
 }
 
 test "render node names" {
