@@ -22,6 +22,7 @@ pub const toplevels = @import("toplevels.zig");
 pub const xdg = @import("xdg.zig");
 pub const icon = @import("icon.zig");
 pub const remoteapp = @import("remoteapp.zig");
+pub const window_fit = @import("window_fit.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

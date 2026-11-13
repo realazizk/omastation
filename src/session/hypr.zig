@@ -190,6 +190,8 @@ pub const MonitorState = struct {
     /// Special workspace shown over the active one (id 0: none).
     special_workspace: []const u8 = "",
     special_workspace_id: i64 = 0,
+    /// Layer-shell exclusive zones (bars, docks) in logical pixels: left, top, right, bottom.
+    reserved: [4]i32 = @splat(0),
 };
 
 /// Must be a JSON number: std.json also parses strings with parseFloat, which can panic.
@@ -229,6 +231,7 @@ const JsonMonitor = struct {
     specialWorkspace: struct { id: JsonNum(i64) = .{ .v = 0 }, name: JsonStr = .{} } = .{},
     focused: bool = false,
     dpmsStatus: bool = true,
+    reserved: [4]JsonNum(i32) = @splat(.{ .v = 0 }),
 };
 
 /// Replaces invalid UTF-8 with '?': Hyprland's JSON can carry raw bytes (Latin-1 X11 titles).
@@ -275,6 +278,7 @@ pub fn parseMonitors(arena: std.mem.Allocator, json_in: []const u8) Error![]Moni
         .id = m.id.v,
         .special_workspace = m.specialWorkspace.name.s,
         .special_workspace_id = m.specialWorkspace.id.v,
+        .reserved = .{ m.reserved[0].v, m.reserved[1].v, m.reserved[2].v, m.reserved[3].v },
     };
     return out;
 }
@@ -945,7 +949,7 @@ test "parse monitors json" {
         \\[{"id":1,"name":"DP-1","description":"x","width":3840,"height":2160,"refreshRate":160.0,
         \\  "x":0,"y":0,"activeWorkspace":{"id":1,"name":"1"},"scale":1.5,"transform":0,"disabled":false,"vrr":false},
         \\ {"id":2,"name":"RDP-1","width":1920,"height":1080,"refreshRate":60.0,"x":2560,"y":0,
-        \\  "activeWorkspace":{"id":2,"name":"2"},"scale":1.25,"disabled":false}]
+        \\  "activeWorkspace":{"id":2,"name":"2"},"scale":1.25,"disabled":false,"reserved":[0,32,0,48]}]
     ;
     const ms = try parseMonitors(arena.allocator(), json);
     try std.testing.expectEqual(@as(usize, 2), ms.len);
@@ -953,6 +957,9 @@ test "parse monitors json" {
     try std.testing.expectEqual(@as(f64, 1.5), ms[0].scale);
     try std.testing.expect(isRdpOutput(ms[1].name));
     try std.testing.expectEqualStrings("2", ms[1].workspace);
+    // Bars and docks: left, top, right, bottom; none reported reads as none.
+    try std.testing.expectEqual([4]i32{ 0, 32, 0, 48 }, ms[1].reserved);
+    try std.testing.expectEqual([4]i32{ 0, 0, 0, 0 }, ms[0].reserved);
     try std.testing.expectError(error.BadResponse, parseMonitors(arena.allocator(), "not json"));
 }
 

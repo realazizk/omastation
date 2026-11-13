@@ -1,6 +1,6 @@
 //! Tests: a fake Hyprland IPC socket (abstract, per test) beside a fake compositor
 //! (src/wl/fake_test.zig). It answers `j/monitors all` with its RDP-n outputs, `j/workspaces`
-//! with none and "ok" to any other command, journaling commands in order with the compositor's
+//! with none, `j/clients` with `clients_json` and "ok" to any other command, journaling commands in order with the compositor's
 //! requests. `output remove` stops the output's captures in the fake compositor before it
 //! answers, as Hyprland does.
 
@@ -19,6 +19,8 @@ pub const FakeHypr = struct {
     compositor: *fake_wl.Fake,
     /// RDP-(k+1) exists; all are the compositor's size, side by side.
     present: [8]bool = @splat(false),
+    /// Set before the request that reads it.
+    clients_json: []const u8 = "[]",
     err: ?anyerror = null,
 
     var serial = std.atomic.Value(u32).init(0);
@@ -79,7 +81,7 @@ pub const FakeHypr = struct {
         }
         const cmd = buf[0..len];
         var out: [4096]u8 = undefined;
-        const reply = if (std.mem.eql(u8, cmd, "j/monitors all")) h.monitorsJson(&out) else if (std.mem.eql(u8, cmd, "j/workspaces")) "[]" else blk: {
+        const reply = if (std.mem.eql(u8, cmd, "j/monitors all")) h.monitorsJson(&out) else if (std.mem.eql(u8, cmd, "j/workspaces")) "[]" else if (std.mem.eql(u8, cmd, "j/clients")) h.clients_json else blk: {
             h.journal.add("ipc {s}", .{cmd[0..@min(cmd.len, 56)]});
             if (std.mem.startsWith(u8, cmd, "output remove RDP-")) {
                 const k = try std.fmt.parseInt(usize, cmd["output remove RDP-".len..], 10);
@@ -100,8 +102,8 @@ pub const FakeHypr = struct {
             if (!p) continue;
             if (!first) w.writeAll(",") catch {};
             first = false;
-            w.print("{{\"name\":\"RDP-{d}\",\"width\":{d},\"height\":{d},\"refreshRate\":60.0,\"x\":{d},\"y\":0,\"scale\":1.0,\"disabled\":false}}", .{
-                k + 1, h.compositor.width, h.compositor.height, k * h.compositor.width,
+            w.print("{{\"id\":{d},\"name\":\"RDP-{d}\",\"width\":{d},\"height\":{d},\"refreshRate\":60.0,\"x\":{d},\"y\":0,\"scale\":1.0,\"disabled\":false}}", .{
+                k, k + 1, h.compositor.width, h.compositor.height, k * h.compositor.width,
             }) catch {};
         }
         w.writeAll("]") catch {};
