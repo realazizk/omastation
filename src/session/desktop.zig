@@ -24,6 +24,7 @@ const cursor_mod = @import("cursor.zig");
 const gpucap = @import("../gpu/capture.zig");
 const window_fit = @import("window_fit.zig");
 const wsblocks = @import("wsblocks.zig");
+const headless = @import("headless.zig");
 
 const log = std.log.scoped(.desktop);
 
@@ -851,11 +852,25 @@ pub const Desktop = struct {
             log.err("restore plan failed: {t}", .{err});
             return;
         };
+        // No desk: Hyprland's FALLBACK takes the workspaces and would show one of its own.
+        const shown = if (headless.isHeadless(d.monitors)) rdpShown(&d.ipc, arena.allocator()) else null;
         for (steps) |st| d.runStep(st);
+        if (shown) |ws| headless.showOnFallback(&d.ipc, d.gpa, ws);
         if (d.opts.console_state_path) |path| _ = c.unlink(path.ptr);
         d.blocks = &.{};
         d.removeBlocksFile();
         log.info("console restored ({d} monitor(s))", .{countPhysicalOn(d.monitors)});
+    }
+
+    /// The workspace RDP-1 shows now (not a special one).
+    fn rdpShown(ipc: *const hypr.Ipc, a: std.mem.Allocator) ?hypr.WorkspaceState {
+        const ms = hypr.monitors(ipc, a) catch return null;
+        for (ms) |m| {
+            if (!std.mem.eql(u8, m.name, console.rdp_output_name) or m.workspace.len == 0) continue;
+            const ws: hypr.WorkspaceState = .{ .id = m.workspace_id, .name = m.workspace, .monitor = m.name };
+            return if (ws.isSpecial()) null else ws;
+        }
+        return null;
     }
 
     /// Atomically write the restore plan for omastation-recover.

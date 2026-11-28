@@ -9,8 +9,10 @@
 //! Hyprland started with nothing plugged in has no output at all: no workspace, and a window
 //! opened finds no monitor (foot: "no monitors available") and never shows. RDP-1 created and
 //! removed again leaves Hyprland's FALLBACK in its place, as after any session: windows open from
-//! then on (in RDP-1's Omarchy block, so the first session does not renumber them), and the lock
-//! screen has a screen to hold.
+//! then on, and the lock screen has a screen to hold. FALLBACK would show a workspace of its own,
+//! which Omarchy renumbers into RDP-1's block when a client comes: so it shows the workspace RDP-1
+//! showed (at boot, the one Omarchy gave it), and windows opened while nobody is connected stay
+//! where they open.
 
 const std = @import("std");
 const c = @import("c");
@@ -107,31 +109,50 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
     return .gave_up;
 }
 
-/// RDP-1 created and removed: Hyprland then keeps its FALLBACK output.
+/// RDP-1 created and removed: Hyprland then keeps its FALLBACK output, showing what RDP-1 showed.
 fn bringUpFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator) void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
     ipc.command(gpa, "output create headless RDP-1") catch |err| {
         log.warn("no output at all, and none could be created ({t}): windows opened before a client connects find no monitor", .{err});
         return;
     };
-    _ = waitFor(ipc, gpa, "RDP-1", 2000);
+    // Omarchy puts it on its own first workspace as it comes.
+    sleepMs(300);
+    const shown = waitFor(ipc, arena.allocator(), "RDP-1", 2000);
     ipc.command(gpa, "output remove RDP-1") catch |err| log.warn("removing the boot output failed: {t}", .{err});
-    if (waitFor(ipc, gpa, "FALLBACK", 3000))
-        log.info("no output at all: Hyprland's fallback output is up, for windows opened before a client connects", .{})
-    else
+    if (waitFor(ipc, arena.allocator(), "FALLBACK", 3000) == null) {
         log.warn("no output at all, and Hyprland's fallback output did not come up: windows opened before a client connects find no monitor", .{});
+        return;
+    }
+    if (shown) |m| if (m.workspace.len > 0) showOnFallback(ipc, gpa, .{ .id = m.workspace_id, .name = m.workspace, .monitor = "FALLBACK" });
+    log.info("no output at all: Hyprland's fallback output is up, for windows opened before a client connects", .{});
 }
 
-/// Until `name` is among the outputs, at most `timeout_ms`.
-fn waitFor(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, name: []const u8, timeout_ms: i64) bool {
+/// FALLBACK shows `ws` (recreated if it went): windows opened while nobody is connected open
+/// there, in the block RDP-1 has, and keep their numbers when a client comes.
+pub fn showOnFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, ws: hypr.WorkspaceState) void {
+    if (ws.isSpecial()) return;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    if (waitFor(ipc, arena.allocator(), "FALLBACK", 2000) == null) return;
+    var buf: [700]u8 = undefined;
+    var fb: [300]u8 = undefined;
+    const focus_fallback = hypr.formatFocusMonitor(&fb, "FALLBACK") catch return;
+    ipc.command(gpa, focus_fallback) catch {};
+    const cmd = hypr.formatFocusWorkspaceHere(&buf, ws) catch return;
+    ipc.command(gpa, cmd) catch |err| log.debug("showing workspace {s} on FALLBACK failed: {t}", .{ ws.name, err });
+}
+
+/// The output called `name` once it is there, at most `timeout_ms`.
+fn waitFor(ipc: *const hypr.Ipc, a: std.mem.Allocator, name: []const u8, timeout_ms: i64) ?hypr.MonitorState {
     const start = nowMs();
     while (nowMs() - start < timeout_ms) {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const ms = hypr.monitors(ipc, arena.allocator()) catch &.{};
-        for (ms) |m| if (std.mem.eql(u8, m.name, name)) return true;
+        const ms = hypr.monitors(ipc, a) catch &.{};
+        for (ms) |m| if (std.mem.eql(u8, m.name, name)) return m;
         sleepMs(50);
     }
-    return false;
+    return null;
 }
 
 fn queryStatus(gpa: std.mem.Allocator, cmd: [:0]const u8) ?Status {
