@@ -9,15 +9,22 @@
 //! Hyprland started with nothing plugged in has no output at all: no workspace, and a window
 //! opened finds no monitor (foot: "no monitors available") and never shows. RDP-1 created and
 //! removed again leaves Hyprland's FALLBACK in its place, as after any session: windows open from
-//! then on, and the lock screen has a screen to hold. FALLBACK would show a workspace of its own,
-//! which Omarchy renumbers into RDP-1's block when a client comes: so it shows the workspace RDP-1
-//! showed (at boot, the one Omarchy gave it), and windows opened while nobody is connected stay
-//! where they open.
+//! then on, and the lock screen has a screen to hold.
+//!
+//! FALLBACK is a new output each time the last one goes (Hyprland 0.56), and Omarchy takes it for
+//! a monitor plugged in: it gets a block of its own and shows that block's first workspace (21),
+//! which the next session finds on RDP-1 and renumbers into RDP-1's block (a window opened
+//! meanwhile on 21 comes back as 3). The workspaces the RDP output had are left with no monitor
+//! at all ("Workspace has no monitor" to a focus) until an output of that name comes back. So
+//! once Omarchy is done with FALLBACK, the workspace RDP-1 showed (at boot, the one Omarchy gave
+//! it) is moved there and shown, its floating windows where they were: windows opened while
+//! nobody is connected open on it, and every number holds when a client comes.
 
 const std = @import("std");
 const c = @import("c");
 const hypr = @import("hypr.zig");
 const probe = @import("probe.zig");
+const console = @import("console.zig");
 
 const log = std.log.scoped(.headless);
 
@@ -120,28 +127,101 @@ fn bringUpFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator) void {
     // Omarchy puts it on its own first workspace as it comes.
     sleepMs(300);
     const shown = waitFor(ipc, arena.allocator(), "RDP-1", 2000);
+    ipc.command(gpa, remember_shown_command) catch {};
     ipc.command(gpa, "output remove RDP-1") catch |err| log.warn("removing the boot output failed: {t}", .{err});
+    ipc.command(gpa, show_on_fallback_command) catch {};
     if (waitFor(ipc, arena.allocator(), "FALLBACK", 3000) == null) {
         log.warn("no output at all, and Hyprland's fallback output did not come up: windows opened before a client connects find no monitor", .{});
         return;
     }
-    if (shown) |m| if (m.workspace.len > 0) showOnFallback(ipc, gpa, .{ .id = m.workspace_id, .name = m.workspace, .monitor = "FALLBACK" });
+    if (shown) |m| if (m.workspace.len > 0) {
+        _ = checkFallbackShows(ipc, gpa, .{ .id = m.workspace_id, .name = m.workspace, .monitor = "FALLBACK" }, 2000);
+    };
     log.info("no output at all: Hyprland's fallback output is up, for windows opened before a client connects", .{});
 }
 
-/// FALLBACK shows `ws` (recreated if it went): windows opened while nobody is connected open
-/// there, in the block RDP-1 has, and keep their numbers when a client comes.
-pub fn showOnFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, ws: hypr.WorkspaceState) void {
-    if (ws.isSpecial()) return;
+/// A step before the RDP outputs go: the workspace RDP-1 shows, kept in Hyprland's Lua state for
+/// `show_on_fallback_command` (a step of omastation-recover's plan too).
+pub const remember_shown_command = "eval local m = hl.get_monitor(\"RDP-1\") local w = m and m.active_workspace " ++
+    "omastation_shown = nil " ++
+    "if w and not w.special then omastation_shown = w.id > 0 and tostring(w.id) or (\"name:\" .. w.name) end";
+
+/// The step after them: FALLBACK shows that workspace, moved over (with no monitor, it would not
+/// be focused) or recreated if it went. It runs in Hyprland on a timer, 50 ms on and then every
+/// 100 ms while FALLBACK is not up or omastation holds Omarchy's reconcile (4 s at most): after
+/// Omarchy's reconcile for the RDP output gone (on a 1 ms timer) and for FALLBACK come, which
+/// would otherwise show 21 on it again or take the workspace into FALLBACK's block. A session
+/// already back (RDP-1 up) ends it. Floating windows are put back where they were: a workspace
+/// with no monitor reaches one with them wrapped to its size.
+pub const show_on_fallback_command = "eval local sel = omastation_shown omastation_shown = nil " ++
+    "if not sel then return end " ++
+    "local tries = 0 " ++
+    "local function show() " ++
+    "tries = tries + 1 " ++
+    "if hl.get_monitor(\"RDP-1\") then return end " ++
+    "if omastation_hold or not hl.get_monitor(\"FALLBACK\") then " ++
+    "if tries < 40 then hl.timer(show, { type = \"oneshot\", timeout = 100 }) end " ++
+    "return end " ++
+    "local w = hl.get_workspace(sel) " ++
+    "if w and not (w.monitor and w.monitor.name == \"FALLBACK\") then " ++
+    "local floats = {} " ++
+    "for _, c in ipairs(hl.get_windows()) do " ++
+    "if c.floating and c.workspace and c.workspace.id == w.id then floats[#floats + 1] = { a = c.address, x = c.at.x, y = c.at.y } end " ++
+    "end " ++
+    "pcall(hl.dispatch, hl.dsp.workspace.move({ workspace = sel, monitor = \"FALLBACK\" })) " ++
+    "for _, f in ipairs(floats) do pcall(hl.dispatch, hl.dsp.window.move({ x = f.x, y = f.y, window = \"address:\" .. f.a })) end " ++
+    "end " ++
+    "pcall(hl.dispatch, hl.dsp.focus({ monitor = \"FALLBACK\" })) " ++
+    "pcall(hl.dispatch, hl.dsp.focus({ workspace = sel })) " ++
+    "end " ++
+    "hl.timer(show, { type = \"oneshot\", timeout = 50 })";
+
+/// The restore steps for a desk with no monitor: `remember_shown_command` before the first RDP
+/// output goes, `show_on_fallback_command` last.
+pub fn withFallbackShow(arena: std.mem.Allocator, steps: []const console.Step) ![]console.Step {
+    var out: std.ArrayList(console.Step) = .empty;
+    try out.ensureTotalCapacity(arena, steps.len + 2);
+    var remembered = false;
+    for (steps) |st| {
+        if (!remembered and std.mem.startsWith(u8, st.cmd, "output remove ")) {
+            out.appendAssumeCapacity(.{ .cmd = remember_shown_command, .critical = false });
+            remembered = true;
+        }
+        out.appendAssumeCapacity(st);
+    }
+    if (remembered) out.appendAssumeCapacity(.{ .cmd = show_on_fallback_command, .critical = false });
+    return out.toOwnedSlice(arena);
+}
+
+/// Whether FALLBACK comes to show `ws` within `timeout_ms`; a warning if not, as windows opened
+/// before the next session then open on a workspace Omarchy renumbers.
+pub fn checkFallbackShows(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, ws: hypr.WorkspaceState, timeout_ms: i64) bool {
+    if (ws.isSpecial()) return true;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    if (waitFor(ipc, arena.allocator(), "FALLBACK", 2000) == null) return;
-    var buf: [700]u8 = undefined;
-    var fb: [300]u8 = undefined;
-    const focus_fallback = hypr.formatFocusMonitor(&fb, "FALLBACK") catch return;
-    ipc.command(gpa, focus_fallback) catch {};
-    const cmd = hypr.formatFocusWorkspaceHere(&buf, ws) catch return;
-    ipc.command(gpa, cmd) catch |err| log.debug("showing workspace {s} on FALLBACK failed: {t}", .{ ws.name, err });
+    var shown_buf: [64]u8 = undefined;
+    var shown: []const u8 = "";
+    var seen = false;
+    const start = nowMs();
+    while (nowMs() - start < timeout_ms) {
+        _ = arena.reset(.retain_capacity);
+        const ms = hypr.monitors(ipc, arena.allocator()) catch &.{};
+        for (ms) |m| {
+            if (!hypr.isFallback(m.name)) continue;
+            if (std.mem.eql(u8, m.workspace, ws.name)) return true;
+            seen = true;
+            const n = @min(m.workspace.len, shown_buf.len);
+            @memcpy(shown_buf[0..n], m.workspace[0..n]);
+            shown = shown_buf[0..n];
+        }
+        sleepMs(50);
+    }
+    if (seen) {
+        log.warn("Hyprland's fallback output shows workspace {s}, not {s} as the session did: windows opened before the next session open there, and Omarchy renumbers them then", .{ shown, ws.name });
+    } else {
+        log.warn("Hyprland's fallback output did not come up: windows opened before the next session find no monitor", .{});
+    }
+    return false;
 }
 
 /// The output called `name` once it is there, at most `timeout_ms`.
@@ -201,4 +281,32 @@ test "the lock screen's status" {
     // Pending with a screen: not yet.
     try std.testing.expect(!parseStatus(gpa, "{\"locked\":true,\"pending\":true,\"secure\":false,\"realScreens\":1}").?.holds());
     try std.testing.expectEqual(@as(?Status, null), parseStatus(gpa, "omarchy-shell is not running"));
+}
+
+test "with no desk, the workspace RDP-1 showed is remembered before it goes and shown on FALLBACK last" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const steps = [_]console.Step{
+        .{ .cmd = "eval hold", .critical = false },
+        .{ .cmd = "output remove RDP-2", .critical = false },
+        .{ .cmd = "output remove RDP-1", .critical = false },
+        .{ .cmd = "eval release", .critical = false },
+    };
+    const out = try withFallbackShow(a, &steps);
+    try std.testing.expectEqual(@as(usize, 6), out.len);
+    try std.testing.expectEqualStrings("eval hold", out[0].cmd);
+    try std.testing.expectEqualStrings(remember_shown_command, out[1].cmd);
+    try std.testing.expectEqualStrings("output remove RDP-2", out[2].cmd);
+    try std.testing.expectEqualStrings("output remove RDP-1", out[3].cmd);
+    try std.testing.expectEqualStrings("eval release", out[4].cmd);
+    try std.testing.expectEqualStrings(show_on_fallback_command, out[5].cmd);
+    // Nothing goes: nothing to show.
+    const none = try withFallbackShow(a, steps[0..1]);
+    try std.testing.expectEqual(@as(usize, 1), none.len);
+    // One IPC command per line in omastation-recover's plan.
+    for ([_][]const u8{ remember_shown_command, show_on_fallback_command }) |cmd| {
+        try std.testing.expect(std.mem.startsWith(u8, cmd, "eval "));
+        try std.testing.expect(std.mem.indexOfScalar(u8, cmd, '\n') == null);
+    }
 }

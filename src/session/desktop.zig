@@ -774,11 +774,14 @@ pub const Desktop = struct {
             try console.planRestoreOutputs(a, d.monitors, d.workspaces, console.rdpOutputNames(a, &d.plan) catch &.{console.rdp_output_name})
         else
             try console.planRestore(a, d.monitors, d.workspaces);
-        if (d.opts.omarchy_blocks_path == null) return steps;
-        // Once the workspaces are back on the desk, before Omarchy reconciles and the monitors
-        // show their workspaces: it then finds every workspace on the monitor whose block it is in.
-        const give: ?[]const u8 = if (d.blocks.len > 0) try wsblocks.formatCommand(a, d.blocks, .give) else null;
-        return console.withOmarchy(a, steps, give, .focus, wsblocks.hold_command, wsblocks.release_command);
+        const all = if (d.opts.omarchy_blocks_path == null) steps else blk: {
+            // Once the workspaces are back on the desk, before Omarchy reconciles and the monitors
+            // show their workspaces: it then finds every workspace on the monitor whose block it is in.
+            const give: ?[]const u8 = if (d.blocks.len > 0) try wsblocks.formatCommand(a, d.blocks, .give) else null;
+            break :blk try console.withOmarchy(a, steps, give, .focus, wsblocks.hold_command, wsblocks.release_command);
+        };
+        // No desk: Hyprland's FALLBACK takes over, and shows what RDP-1 showed.
+        return if (headless.isHeadless(d.monitors)) headless.withFallbackShow(a, all) else all;
     }
 
     /// Omarchy's per-monitor workspaces (wsblocks.zig): each RDP output takes the block of the desk
@@ -852,10 +855,10 @@ pub const Desktop = struct {
             log.err("restore plan failed: {t}", .{err});
             return;
         };
-        // No desk: Hyprland's FALLBACK takes the workspaces and would show one of its own.
+        // No desk: the steps have Hyprland's FALLBACK show what RDP-1 shows now.
         const shown = if (headless.isHeadless(d.monitors)) rdpShown(&d.ipc, arena.allocator()) else null;
         for (steps) |st| d.runStep(st);
-        if (shown) |ws| headless.showOnFallback(&d.ipc, d.gpa, ws);
+        if (shown) |ws| _ = headless.checkFallbackShows(&d.ipc, d.gpa, ws, 2000);
         if (d.opts.console_state_path) |path| _ = c.unlink(path.ptr);
         d.blocks = &.{};
         d.removeBlocksFile();
