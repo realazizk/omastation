@@ -169,7 +169,9 @@ pub fn planRestoreOutputs(arena: std.mem.Allocator, monitors_in: []const hypr.Mo
         for (workspaces) |w| {
             if (!movable(monitors, w)) continue;
             if (isActiveOn(monitors, w) != active_pass) continue;
-            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatWorkspaceMove(&buf, w, w.monitor)), .critical = false });
+            // From the snapshot taken at enter: its windows may have closed since, or Omarchy
+            // renumbered it while its monitor was dark (and moves it back itself).
+            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatWorkspaceMoveIfThere(&buf, w, w.monitor)), .critical = false });
         }
     }
     // Focused monitor last so it keeps the focus; an empty, dropped workspace is recreated.

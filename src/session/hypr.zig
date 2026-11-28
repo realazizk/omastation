@@ -892,6 +892,18 @@ pub fn formatWorkspaceMove(buf: []u8, w: WorkspaceState, monitor: []const u8) er
     });
 }
 
+/// `formatWorkspaceMove` for a workspace that may be gone by now (all its windows closed, or
+/// Omarchy renumbered it): nothing then, rather than Hyprland's "Workspace not found".
+pub fn formatWorkspaceMoveIfThere(buf: []u8, w: WorkspaceState, monitor: []const u8) error{NoSpaceLeft}![]const u8 {
+    var sel_buf: [256]u8 = undefined;
+    var ws_q: [600]u8 = undefined;
+    var mon_q: [300]u8 = undefined;
+    const sel = try luaString(&ws_q, try workspaceSelector(&sel_buf, w));
+    return std.fmt.bufPrint(buf, "eval if hl.get_workspace({s}) then hl.dispatch(hl.dsp.workspace.move({{ workspace = {s}, monitor = {s} }})) end", .{
+        sel, sel, try luaString(&mon_q, monitor),
+    });
+}
+
 pub fn formatFocusMonitor(buf: []u8, monitor: []const u8) error{NoSpaceLeft}![]const u8 {
     var q: [300]u8 = undefined;
     return std.fmt.bufPrint(buf, "eval hl.dispatch(hl.dsp.focus({{ monitor = {s} }}))", .{try luaString(&q, monitor)});
@@ -995,6 +1007,10 @@ test "workspace moves and exec are valid, quoted Lua" {
     try std.testing.expectEqualStrings(
         "eval hl.dispatch(hl.dsp.workspace.move({ workspace = \"name:a\\\"b\", monitor = \"DP-1\" }))",
         try formatWorkspaceMove(&buf, .{ .id = -1337, .name = "a\"b", .monitor = "RDP-1" }, "DP-1"),
+    );
+    try std.testing.expectEqualStrings(
+        "eval if hl.get_workspace(\"3\") then hl.dispatch(hl.dsp.workspace.move({ workspace = \"3\", monitor = \"DP-1\" })) end",
+        try formatWorkspaceMoveIfThere(&buf, .{ .id = 3, .name = "3", .monitor = "RDP-1" }, "DP-1"),
     );
     try std.testing.expectEqualStrings("eval hl.exec_cmd(\"omarchy-system-lock\")", try formatExec(&buf, "omarchy-system-lock"));
     var q: [32]u8 = undefined;
