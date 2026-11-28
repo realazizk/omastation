@@ -64,15 +64,28 @@ pub fn planEnter(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, 
         if (!enterMovable(monitors, w)) continue;
         try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatWorkspaceMove(&buf, w, rdp_output_name)), .critical = false });
     }
-    for (monitors) |m| {
-        if (!isPhysical(m) or m.disabled) continue;
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true, .kind = .darken });
-    }
+    if (try darkenStep(arena, monitors)) |st| try steps.append(arena, st);
     if (deskWorkspace(monitors)) |ws| {
         try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, rdp_output_name)), .critical = false });
         try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false });
     }
     return steps.toOwnedSlice(arena);
+}
+
+/// Every lit physical monitor off in one command: Omarchy (wsblocks.zig) reconciles its workspaces
+/// on a timer after each monitor goes, and between two commands it would find one monitor's
+/// workspaces on an RDP output while their monitor was still lit, and keep them there for good.
+fn darkenStep(arena: std.mem.Allocator, monitors: []const hypr.MonitorState) !?Step {
+    var cmd: std.ArrayList(u8) = .empty;
+    var buf: [1100]u8 = undefined;
+    for (monitors) |m| {
+        if (!isPhysical(m) or m.disabled) continue;
+        const one = try hypr.formatMonitorOff(&buf, m.name);
+        // "eval " once, then each monitor's call.
+        try cmd.appendSlice(arena, if (cmd.items.len == 0) one else one["eval".len..]);
+    }
+    if (cmd.items.len == 0) return null;
+    return .{ .cmd = try cmd.toOwnedSlice(arena), .critical = true, .kind = .darken };
 }
 
 /// The focused enabled physical monitor's workspace, else the leftmost one's; never a special one.
@@ -187,28 +200,35 @@ pub fn workspaceTargets(monitors: []const hypr.MonitorState, plan: *const multim
     for (phys[0..np], 0..) |p, k| out[p.i] = if (k < n) @intCast(outs[k].i) else 0;
 }
 
-/// The desk monitor (index into `monitors`) each output stands in for: the first physical
-/// monitor in reading order whose workspaces `workspaceTargets` gives it; null for none.
+/// The desk monitor (index into `monitors`) each output shows, given `workspaceTargets`: the
+/// focused one among those whose workspaces it takes, else the first left to right. Returns the
+/// output the focused monitor's workspaces go to.
+fn shownMonitors(monitors: []const hypr.MonitorState, targets: []const ?u8, shown: []?usize) ?usize {
+    var focused_out: ?usize = null;
+    for (monitors, targets, 0..) |m, t, i| {
+        const o = t orelse continue;
+        if (m.workspace.len == 0 or o >= shown.len) continue;
+        if (m.focused) focused_out = o;
+        const prev = shown[o] orelse {
+            shown[o] = i;
+            continue;
+        };
+        const cur = monitors[prev];
+        const first = m.x < cur.x or (m.x == cur.x and m.y < cur.y);
+        if (m.focused or (!cur.focused and first)) shown[o] = i;
+    }
+    return focused_out;
+}
+
+/// The desk monitor (index into `monitors`) each output stands in for: the one whose workspace
+/// it shows when entering, so that workspace keeps its number; null for none.
 pub fn standIns(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, plan: *const multimon.SessionPlan) ![]?usize {
     if (plan.count == 0 or plan.count > multimon.max_monitors) return error.InvalidPlan;
     const targets = try arena.alloc(?u8, monitors.len);
     workspaceTargets(monitors, plan, targets);
-    const order = try arena.alloc(usize, monitors.len);
-    for (order, 0..) |*o, i| o.* = i;
-    const less = struct {
-        fn f(ms: []const hypr.MonitorState, a: usize, b: usize) bool {
-            const ma = ms[a];
-            const mb = ms[b];
-            return ma.x < mb.x or (ma.x == mb.x and (ma.y < mb.y or (ma.y == mb.y and a < b)));
-        }
-    }.f;
-    std.mem.sort(usize, order, monitors, less);
     const out = try arena.alloc(?usize, plan.count);
     @memset(out, null);
-    for (order) |i| {
-        const t = targets[i] orelse continue;
-        if (out[t] == null) out[t] = i;
-    }
+    _ = shownMonitors(monitors, targets, out);
     return out;
 }
 
@@ -231,25 +251,10 @@ pub fn planEnterOutputs(arena: std.mem.Allocator, monitors: []const hypr.Monitor
             try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatWorkspaceMove(&buf, w, plan.outputs[t].name())), .critical = false });
         }
     }
-    for (monitors) |m| {
-        if (!isPhysical(m) or m.disabled) continue;
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true, .kind = .darken });
-    }
+    if (try darkenStep(arena, monitors)) |st| try steps.append(arena, st);
     // Each output shows its first monitor's workspace (left to right), or the focused one's.
     var shown: [multimon.max_monitors]?usize = @splat(null);
-    var focused_out: ?usize = null;
-    for (monitors, targets, 0..) |m, t, i| {
-        const o = t orelse continue;
-        if (m.workspace.len == 0) continue;
-        if (m.focused) focused_out = o;
-        const prev = shown[o] orelse {
-            shown[o] = i;
-            continue;
-        };
-        const cur = monitors[prev];
-        const first = m.x < cur.x or (m.x == cur.x and m.y < cur.y);
-        if (m.focused or (!cur.focused and first)) shown[o] = i;
-    }
+    const focused_out = shownMonitors(monitors, targets, &shown);
     for ([_]bool{ false, true }) |focused_pass| {
         for (shown[0..plan.count], 0..) |maybe, o| {
             const i = maybe orelse continue;
@@ -489,13 +494,10 @@ fn allOff(monitors: []const hypr.MonitorState) bool {
 /// Those enabled before the session, or all if the never-dark rule lit them.
 pub fn planPhysicalOff(arena: std.mem.Allocator, monitors_in: []const hypr.MonitorState) ![]Step {
     const monitors = try neverDark(arena, monitors_in);
-    var steps: std.ArrayList(Step) = .empty;
-    var buf: [1100]u8 = undefined;
-    for (monitors) |m| {
-        if (!isPhysical(m) or m.disabled) continue;
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true });
-    }
-    return steps.toOwnedSlice(arena);
+    const st = try darkenStep(arena, monitors) orelse return &.{};
+    const steps = try arena.alloc(Step, 1);
+    steps[0] = st;
+    return steps;
 }
 
 fn onEnabledPhysical(monitors: []const hypr.MonitorState, name: []const u8) bool {
@@ -649,9 +651,9 @@ test "enter: create, move every workspace, then darken physical monitors" {
     const mons = snapshotFixture();
     const wss = workspacesFixture();
     const steps = try planEnter(arena.allocator(), &mons, &wss, .{ .width = 1920, .height = 1080, .scale = 1.25 });
-    try std.testing.expectEqual(@as(usize, 10), steps.len);
-    try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ monitor = \"RDP-1\" }))", steps[8].cmd);
-    try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ workspace = \"1\", on_current_monitor = true }))", steps[9].cmd);
+    try std.testing.expectEqual(@as(usize, 9), steps.len);
+    try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ monitor = \"RDP-1\" }))", steps[7].cmd);
+    try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ workspace = \"1\", on_current_monitor = true }))", steps[8].cmd);
     try std.testing.expectEqualStrings("output create headless RDP-1", steps[1].cmd);
     try std.testing.expect(steps[0].critical and steps[1].critical);
     try std.testing.expect(std.mem.indexOf(u8, steps[0].cmd, "output = \"RDP-1\"") != null);
@@ -666,9 +668,10 @@ test "enter: create, move every workspace, then darken physical monitors" {
     }
     try std.testing.expect(indexOf(steps, "special:") == null);
     try std.testing.expect(indexOf(steps, "\"5\"") == null);
+    // Both in one command: Omarchy sees the whole desk go at once.
     const off = indexOf(steps, "\"eDP-1\", disabled = true").?;
-    try std.testing.expect(steps[off].critical);
-    try std.testing.expect(indexOf(steps, "\"DP-1\", disabled = true") != null);
+    try std.testing.expect(steps[off].critical and steps[off].kind == .darken);
+    try std.testing.expectEqualStrings("eval hl.monitor({ output = \"eDP-1\", disabled = true }) hl.monitor({ output = \"DP-1\", disabled = true })", steps[off].cmd);
     // A monitor that was already off is left alone.
     try std.testing.expect(indexOf(steps, "HDMI-A-1") == null);
 }
@@ -726,7 +729,7 @@ test "enter with several outputs: the desk's empty workspace moves to its output
     try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ monitor = \"RDP-1\" }))", steps[steps.len - 2].cmd);
 }
 
-test "stand-ins: each output's first desk monitor in reading order, the same as its workspaces" {
+test "stand-ins: each output takes the block of the desk monitor it shows" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -739,6 +742,11 @@ test "stand-ins: each output's first desk monitor in reading order, the same as 
     l2.monitors[0] = .{ .left = 0, .top = 0, .width = 1600, .height = 900, .primary = true };
     l2.monitors[1] = .{ .left = 1600, .top = 0, .width = 1280, .height = 1024 };
     try std.testing.expectEqualSlices(?usize, &.{ 0, 1 }, try standIns(a, &mons, &(try multimon.planSession(&l2, .{ .base_x = rdpBaseX(&mons) }))));
+    // With one output, the focused desk monitor (the one it shows), wherever it is.
+    var right_focused = mons;
+    right_focused[0].focused = false;
+    right_focused[1].focused = true;
+    try std.testing.expectEqualSlices(?usize, &.{1}, try standIns(a, &right_focused, &(try multimon.planSession(&l1, .{ .base_x = rdpBaseX(&mons) }))));
     // The primary on the right: RDP-1 shows the right desk monitor's workspaces.
     l2.monitors[0] = .{ .left = 1600, .top = 0, .width = 1600, .height = 900, .primary = true };
     l2.monitors[1] = .{ .left = 0, .top = 0, .width = 1280, .height = 1024 };
@@ -810,7 +818,8 @@ test "desk look: physical monitors on and off, RDP-1 untouched" {
     try std.testing.expectEqual(@as(usize, 3), on.len);
     try std.testing.expect(indexOf(on, "\"eDP-1\", disabled = false").? < indexOf(on, "dpms").?);
     const off = try planPhysicalOff(arena.allocator(), &mons);
-    try std.testing.expectEqual(@as(usize, 2), off.len);
+    try std.testing.expectEqual(@as(usize, 1), off.len);
+    try std.testing.expectEqualStrings("eval hl.monitor({ output = \"eDP-1\", disabled = true }) hl.monitor({ output = \"DP-1\", disabled = true })", off[0].cmd);
     for ([_][]const Step{ on, off }) |plan| {
         try std.testing.expect(indexOf(plan, "RDP-1") == null);
         try std.testing.expect(indexOf(plan, "HDMI-A-1") == null);
