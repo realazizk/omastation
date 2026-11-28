@@ -57,7 +57,13 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) ![]Row {
 pub const Pair = struct {
     rdp: []const u8,
     desk: []const u8,
+    /// The desk monitor as Omarchy knows it, for one that is unplugged (`absentDesks`): `desk`
+    /// is then not looked at.
+    identity: ?[]const u8 = null,
 };
+
+/// Workspace ids per block (the module's SLOTS): block N holds N*10+1 to N*10+10.
+const slots = 10;
 
 /// A block for an identity; null removes the identity's block.
 pub const Assign = struct {
@@ -105,7 +111,7 @@ pub fn plan(arena: std.mem.Allocator, rows: []const Row, monitors: []const hypr.
     var swaps: std.ArrayList(Swap) = .empty;
     for (pairs) |p| {
         // Copies: an RDP output not there yet is known by its name, which may live in a plan that changes.
-        const desk = try arena.dupe(u8, identityOf(rows, monitors, p.desk));
+        const desk = try arena.dupe(u8, p.identity orelse identityOf(rows, monitors, p.desk));
         // A monitor Omarchy never gave a block keeps the module's own way.
         const desk_block = blockOf(rows, desk) orelse continue;
         const rdp = try arena.dupe(u8, identityOf(rows, monitors, p.rdp));
@@ -119,6 +125,58 @@ pub fn plan(arena: std.mem.Allocator, rows: []const Row, monitors: []const hypr.
         });
     }
     return swaps.toOwnedSlice(arena);
+}
+
+/// The monitors unplugged from a desk that their workspaces still wait for: workspaces with
+/// windows, on no monitor (Hyprland leaves the last output's so) or on FALLBACK, in the block of
+/// a physical monitor that is not connected. With no desk monitor lit, these are what the RDP
+/// outputs stand in for: Hyprland brings such workspaces onto the first output that comes, and
+/// Omarchy would renumber them into its block (11 12 13 coming back as 2 3 4). The monitor with
+/// the most windows first, then the lower block.
+pub fn absentDesks(arena: std.mem.Allocator, rows: []const Row, monitors: []const hypr.MonitorState, workspaces: []const hypr.WorkspaceState) ![]const []const u8 {
+    const Owner = struct { identity: []const u8, block: u32, windows: u32 };
+    var owners: std.ArrayList(Owner) = .empty;
+    for (workspaces) |w| {
+        if (w.isSpecial() or w.id < 1 or w.windows == 0) continue;
+        if (!hypr.isFallback(w.monitor) and isMonitor(monitors, w.monitor)) continue;
+        const b = @divFloor(w.id - 1, slots);
+        if (b > std.math.maxInt(u32)) continue;
+        const block: u32 = @intCast(b);
+        const row = rowOfBlock(rows, block) orelse continue;
+        if (blockOf(rows, row.identity) != block) continue;
+        if (row.connector.len > 0 or hypr.isRdpOutput(row.identity) or hypr.isFallback(row.identity)) continue;
+        for (owners.items) |*o| {
+            if (o.block == block) {
+                o.windows += w.windows;
+                break;
+            }
+        } else try owners.append(arena, .{ .identity = row.identity, .block = block, .windows = w.windows });
+    }
+    std.mem.sort(Owner, owners.items, {}, struct {
+        fn lessThan(_: void, a: Owner, b: Owner) bool {
+            return a.windows > b.windows or (a.windows == b.windows and a.block < b.block);
+        }
+    }.lessThan);
+    const out = try arena.alloc([]const u8, owners.items.len);
+    for (owners.items, out) |o, *identity| identity.* = o.identity;
+    return out;
+}
+
+fn isMonitor(monitors: []const hypr.MonitorState, name: []const u8) bool {
+    for (monitors) |m| {
+        if (std.mem.eql(u8, m.name, name)) return true;
+    }
+    return false;
+}
+
+/// The line of the identity that owns `block` (the last, as in the module's table).
+fn rowOfBlock(rows: []const Row, block: u32) ?Row {
+    var i = rows.len;
+    while (i > 0) {
+        i -= 1;
+        if (rows[i].block == block) return rows[i];
+    }
+    return null;
 }
 
 fn swapped(swaps: []const Swap, identity: []const u8) bool {
@@ -296,4 +354,68 @@ test "two desk monitors on two RDP outputs, identities escaped" {
     // The same desk monitor twice is swapped once.
     const twice = try plan(a, rows, &mons, &.{ .{ .rdp = "RDP-1", .desk = "DP-1" }, .{ .rdp = "RDP-2", .desk = "DP-1" } });
     try std.testing.expectEqual(@as(usize, 1), twice.len);
+}
+
+fn testWorkspace(id: i64, monitor: []const u8, windows: u32) hypr.WorkspaceState {
+    return .{ .id = id, .name = "", .monitor = monitor, .windows = windows };
+}
+
+test "the desk's monitor unplugged: RDP-1 stands in for it, its workspaces keep their numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msi = "Microstep MAG 274U E16M CF0H105600840";
+    const rows = try parse(a, "0\t\tRDP-1\n1\t\t" ++ msi ++ "\n2\tFALLBACK\tFALLBACK\n");
+    const mons = [_]hypr.MonitorState{testMonitor("FALLBACK", "")};
+    // 11 and 12 on no monitor ("?"), 13 on FALLBACK; FALLBACK's own 21 and an empty 14 do not count.
+    const ws = [_]hypr.WorkspaceState{ testWorkspace(11, "?", 2), testWorkspace(12, "?", 1), testWorkspace(13, "FALLBACK", 1), testWorkspace(14, "?", 0), testWorkspace(21, "FALLBACK", 1) };
+    const absent = try absentDesks(a, rows, &mons, &ws);
+    try std.testing.expectEqual(@as(usize, 1), absent.len);
+    try std.testing.expectEqualStrings(msi, absent[0]);
+    const swaps = try plan(a, rows, &mons, &.{.{ .rdp = "RDP-1", .desk = "", .identity = absent[0] }});
+    try std.testing.expectEqual(@as(usize, 1), swaps.len);
+    try std.testing.expect(std.mem.endsWith(u8, try formatCommand(a, swaps, .take), "blocks[\"RDP-1\"] = 1 blocks[\"" ++ msi ++ "\"] = 0 assign(connected())"));
+    try std.testing.expect(std.mem.endsWith(u8, try formatCommand(a, swaps, .give), "blocks[\"" ++ msi ++ "\"] = 1 blocks[\"RDP-1\"] = 0 assign(connected())"));
+}
+
+test "nothing to stand in for: RDP-1's own, a connected monitor's, special and stray workspaces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try parse(a, "0\t\tRDP-1\n1\tDP-1\tLit\n2\tFALLBACK\tFALLBACK\n3\t\tStale\n3\t\tNow\n");
+    const mons = [_]hypr.MonitorState{ testMonitor("FALLBACK", ""), testMonitor("DP-1", "Lit") };
+    const ws = [_]hypr.WorkspaceState{
+        // A headless session's own, waiting for RDP-1 to come back.
+        testWorkspace(2, "?", 3),
+        // A connected monitor's block, even off its monitor.
+        testWorkspace(11, "?", 1),
+        // On a monitor that is there.
+        testWorkspace(31, "DP-1", 1),
+        // A block no line names, a special one, a huge id.
+        testWorkspace(51, "?", 1),
+        .{ .id = -98, .name = "special:magic", .monitor = "?", .windows = 1 },
+        testWorkspace(std.math.maxInt(i64), "?", 1),
+    };
+    try std.testing.expectEqual(@as(usize, 0), (try absentDesks(a, rows, &mons, &ws)).len);
+    // A block named twice: its last line, as the module reads the file.
+    const now = [_]hypr.WorkspaceState{testWorkspace(32, "?", 1)};
+    const absent = try absentDesks(a, rows, &mons, &now);
+    try std.testing.expectEqual(@as(usize, 1), absent.len);
+    try std.testing.expectEqualStrings("Now", absent[0]);
+}
+
+test "two monitors unplugged: the one with the most windows first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try parse(a, "0\t\tLeft\n1\t\tRight\n2\t\tRDP-1\n3\t\tFALLBACK\n");
+    const mons = [_]hypr.MonitorState{testMonitor("FALLBACK", "")};
+    const ws = [_]hypr.WorkspaceState{ testWorkspace(1, "?", 1), testWorkspace(11, "?", 2), testWorkspace(12, "?", 1), testWorkspace(2, "FALLBACK", 2) };
+    const absent = try absentDesks(a, rows, &mons, &ws);
+    try std.testing.expectEqual(@as(usize, 2), absent.len);
+    // Left 3 windows, Right 3: the lower block first.
+    try std.testing.expectEqualStrings("Left", absent[0]);
+    try std.testing.expectEqualStrings("Right", absent[1]);
+    const more = [_]hypr.WorkspaceState{ testWorkspace(1, "?", 1), testWorkspace(11, "?", 2) };
+    try std.testing.expectEqualStrings("Right", (try absentDesks(a, rows, &mons, &more))[0]);
 }

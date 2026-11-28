@@ -802,6 +802,14 @@ pub const Desktop = struct {
             const i = maybe orelse continue;
             pairs.append(a, .{ .rdp = d.plan.outputs[o].name(), .desk = d.monitors[i].name }) catch return null;
         }
+        // No desk monitor lit: the outputs stand in for monitors unplugged from the desk, whose
+        // workspaces Hyprland brings onto the first output that comes.
+        if (headless.isHeadless(d.monitors)) {
+            const absent = wsblocks.absentDesks(a, rows, d.monitors, d.workspaces) catch return null;
+            for (absent[0..@min(absent.len, d.plan.count)], 0..) |identity, o| {
+                pairs.append(a, .{ .rdp = d.plan.outputs[o].name(), .desk = "", .identity = identity }) catch return null;
+            }
+        }
         const swaps = wsblocks.plan(a, rows, d.monitors, pairs.items) catch return null;
         if (swaps.len == 0) return null;
         const take = wsblocks.formatCommand(a, swaps, .take) catch return null;
