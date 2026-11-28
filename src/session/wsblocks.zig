@@ -5,7 +5,10 @@
 //! output's block under new numbers, the desk's 1 2 3 4 showing as, say, 4 5 6 7, and go back when
 //! the desk lights. So for the session each RDP output takes the block of the desk monitor it
 //! stands in for, and that monitor the RDP output's: the workspaces keep their ids, the bar its
-//! labels, SUPER + 3 its workspace. Leaving gives the blocks back before the desk lights.
+//! labels, SUPER + 3 its workspace. The blocks change hands only while every workspace is on the
+//! monitor whose block it is in: taken once omastation has moved the desk's workspaces to the RDP
+//! outputs, before the desk goes dark; given back once they are on the desk again, before the RDP
+//! outputs go. Omarchy, reconciling at each monitor change, then has nothing to move itself.
 //!
 //! The blocks live in the module's Lua state, reached through `o.workspaces` and its upvalues, and
 //! in its state file, which the bar reads and the module reloads from at every config reload.
@@ -67,7 +70,7 @@ pub const Swap = struct {
     rdp: []const u8,
     /// Entering: the RDP output the desk monitor's block, the desk monitor the RDP output's.
     take: [2]Assign,
-    /// Leaving, before the desk lights: both as they were.
+    /// Leaving, once the workspaces are back on the desk: both as they were.
     give: [2]Assign,
 };
 
