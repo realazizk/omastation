@@ -388,10 +388,12 @@ pub const Desktop = struct {
         // Omarchy as an output comes (floating windows would stay where they were), and before
         // the desk goes dark.
         const take = d.planBlocks();
-        const steps = if (d.opts.omarchy_blocks_path != null)
+        const with_omarchy = if (d.opts.omarchy_blocks_path != null)
             try console.withOmarchy(arena, outputs_steps, take, .darken, wsblocks.hold_command, wsblocks.release_command)
         else
             outputs_steps;
+        // No desk: FALLBACK's floating windows keep their places on RDP-1.
+        const steps = if (headless.isHeadless(d.monitors)) try headless.withFloatsKept(arena, with_omarchy) else with_omarchy;
         for (steps) |st| {
             d.hyprCommand(st.cmd) catch |err| {
                 if (st.kind == .blocks) {

@@ -18,7 +18,9 @@
 //! at all ("Workspace has no monitor" to a focus) until an output of that name comes back. So
 //! once Omarchy is done with FALLBACK, the workspace RDP-1 showed (at boot, the one Omarchy gave
 //! it) is moved there and shown, its floating windows where they were: windows opened while
-//! nobody is connected open on it, and every number holds when a client comes.
+//! nobody is connected open on it, and every number holds when a client comes. Hyprland brings
+//! it back onto RDP-1 before RDP-1 has a position, a pixel up and left: the session puts
+//! FALLBACK's floating windows back where they were.
 
 const std = @import("std");
 const c = @import("c");
@@ -193,6 +195,55 @@ pub fn withFallbackShow(arena: std.mem.Allocator, steps: []const console.Step) !
     return out.toOwnedSlice(arena);
 }
 
+/// A step before a session creates RDP-1 with no desk: the floating windows on FALLBACK and their
+/// places on it, for `put_back_floats_command`.
+pub const remember_floats_command = "eval omastation_floats = {} " ++
+    "local fb = hl.get_monitor(\"FALLBACK\") " ++
+    "if fb then for _, c in ipairs(hl.get_windows()) do " ++
+    "if c.floating and c.monitor and c.monitor.name == \"FALLBACK\" then " ++
+    "omastation_floats[#omastation_floats + 1] = { a = c.address, x = c.at.x - fb.x, y = c.at.y - fb.y } end " ++
+    "end end";
+
+/// The step after the session's outputs are made: those windows at the same places on the RDP
+/// output they are on. Hyprland brings the workspace an output showed back onto it as it
+/// connects, before it has a position ((-1,-1), "unset"), so floating windows came a pixel up and
+/// left each session. On a Hyprland timer, until the output has its position (1 s at most).
+pub const put_back_floats_command = "eval local saved = omastation_floats omastation_floats = nil " ++
+    "if not saved or #saved == 0 then return end " ++
+    "local tries = 0 " ++
+    "local function put() " ++
+    "tries = tries + 1 " ++
+    "for _, f in ipairs(saved) do " ++
+    "local c = hl.get_window(\"address:\" .. f.a) " ++
+    "local m = c and c.floating and c.monitor " ++
+    "if m and m.name:match(\"^RDP%-\") then " ++
+    "if m.x == -1 and m.y == -1 then " ++
+    "if tries < 10 then hl.timer(put, { type = \"oneshot\", timeout = 100 }) end " ++
+    "return end " ++
+    "if c.at.x ~= m.x + f.x or c.at.y ~= m.y + f.y then " ++
+    "pcall(hl.dispatch, hl.dsp.window.move({ x = m.x + f.x, y = m.y + f.y, window = \"address:\" .. f.a })) end " ++
+    "end " ++
+    "end " ++
+    "end " ++
+    "hl.timer(put, { type = \"oneshot\", timeout = 100 })";
+
+/// A session's steps with no desk: `remember_floats_command` before the first RDP output is
+/// created, `put_back_floats_command` last. Nothing when none is created (RDP-1 is already up).
+pub fn withFloatsKept(arena: std.mem.Allocator, steps: []const console.Step) ![]console.Step {
+    var out: std.ArrayList(console.Step) = .empty;
+    try out.ensureTotalCapacity(arena, steps.len + 2);
+    var remembered = false;
+    for (steps) |st| {
+        if (!remembered and std.mem.startsWith(u8, st.cmd, "output create ")) {
+            out.appendAssumeCapacity(.{ .cmd = remember_floats_command, .critical = false });
+            remembered = true;
+        }
+        out.appendAssumeCapacity(st);
+    }
+    if (remembered) out.appendAssumeCapacity(.{ .cmd = put_back_floats_command, .critical = false });
+    return out.toOwnedSlice(arena);
+}
+
 /// Whether FALLBACK comes to show `ws` within `timeout_ms`; a warning if not, as windows opened
 /// before the next session then open on a workspace Omarchy renumbers.
 pub fn checkFallbackShows(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, ws: hypr.WorkspaceState, timeout_ms: i64) bool {
@@ -304,8 +355,20 @@ test "with no desk, the workspace RDP-1 showed is remembered before it goes and 
     // Nothing goes: nothing to show.
     const none = try withFallbackShow(a, steps[0..1]);
     try std.testing.expectEqual(@as(usize, 1), none.len);
+    // A session's start: FALLBACK's floating windows noted before RDP-1 is made, put back last.
+    const enter = [_]console.Step{
+        .{ .cmd = "eval rule", .critical = true },
+        .{ .cmd = "output create headless RDP-1", .critical = true },
+        .{ .cmd = "eval release", .critical = false },
+    };
+    const kept = try withFloatsKept(a, &enter);
+    try std.testing.expectEqual(@as(usize, 5), kept.len);
+    try std.testing.expectEqualStrings(remember_floats_command, kept[1].cmd);
+    try std.testing.expectEqualStrings("output create headless RDP-1", kept[2].cmd);
+    try std.testing.expectEqualStrings(put_back_floats_command, kept[4].cmd);
+    try std.testing.expectEqual(@as(usize, 1), (try withFloatsKept(a, enter[0..1])).len);
     // One IPC command per line in omastation-recover's plan.
-    for ([_][]const u8{ remember_shown_command, show_on_fallback_command }) |cmd| {
+    for ([_][]const u8{ remember_shown_command, show_on_fallback_command, remember_floats_command, put_back_floats_command }) |cmd| {
         try std.testing.expect(std.mem.startsWith(u8, cmd, "eval "));
         try std.testing.expect(std.mem.indexOfScalar(u8, cmd, '\n') == null);
     }
