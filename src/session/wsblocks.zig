@@ -101,10 +101,11 @@ fn blockOf(rows: []const Row, identity: []const u8) ?u32 {
 pub fn plan(arena: std.mem.Allocator, rows: []const Row, monitors: []const hypr.MonitorState, pairs: []const Pair) ![]const Swap {
     var swaps: std.ArrayList(Swap) = .empty;
     for (pairs) |p| {
-        const desk = identityOf(rows, monitors, p.desk);
+        // Copies: an RDP output not there yet is known by its name, which may live in a plan that changes.
+        const desk = try arena.dupe(u8, identityOf(rows, monitors, p.desk));
         // A monitor Omarchy never gave a block keeps the module's own way.
         const desk_block = blockOf(rows, desk) orelse continue;
-        const rdp = identityOf(rows, monitors, p.rdp);
+        const rdp = try arena.dupe(u8, identityOf(rows, monitors, p.rdp));
         if (std.mem.eql(u8, desk, rdp) or swapped(swaps.items, desk) or swapped(swaps.items, rdp)) continue;
         const rdp_block = blockOf(rows, rdp);
         if (rdp_block == desk_block) continue;
@@ -213,6 +214,22 @@ test "an RDP output Omarchy never saw: the desk's block, and none again after" {
     try std.testing.expectEqual(@as(?u32, null), swaps[0].give[1].block);
     const cmd = try formatCommand(a, swaps, .give);
     try std.testing.expect(std.mem.endsWith(u8, cmd, "blocks[\"Red Hat Inc. QEMU Monitor\"] = 0 blocks[\"RDP-1\"] = nil assign(connected())"));
+}
+
+test "the swaps keep their own copies of the names they were given" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try parse(a, "4\t\tDESK-2\n5\t\tRDP-2\n");
+    const mons = [_]hypr.MonitorState{testMonitor("DESK-2", "")};
+    var name = "RDP-2".*;
+    const swaps = try plan(a, rows, &mons, &.{.{ .rdp = &name, .desk = "DESK-2" }});
+    // A relayout reuses the plan the name was in.
+    name = "odeEx".*;
+    try std.testing.expectEqualStrings("RDP-2", swaps[0].rdp);
+    try std.testing.expectEqualStrings("RDP-2", swaps[0].take[0].identity);
+    try std.testing.expectEqualStrings("RDP-2", swaps[0].give[1].identity);
+    try std.testing.expect(std.mem.endsWith(u8, try formatCommand(a, swaps, .give), "blocks[\"DESK-2\"] = 4 blocks[\"RDP-2\"] = 5 assign(connected())"));
 }
 
 test "nothing to swap without Omarchy's blocks" {
