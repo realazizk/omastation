@@ -34,6 +34,8 @@ pub const Step = struct {
         blocks,
         /// Omarchy's reconciles held or released (wsblocks.hold_command).
         hold,
+        /// The last steps: each output or monitor shows its workspace (recreated if it is gone).
+        focus,
     };
 };
 
@@ -48,6 +50,22 @@ pub fn insertBefore(arena: std.mem.Allocator, steps: []const Step, kind: Step.Ki
     out[at] = step;
     @memcpy(out[at + 1 ..], steps[at..]);
     return out;
+}
+
+/// Omarchy's part of a change of outputs (wsblocks.zig): `hold` first, `swap` (taking or giving
+/// back the workspace blocks) just before the first step of `swap_before`, and `release` just
+/// before the first `.focus` step, else last. The blocks thus change hands once every workspace
+/// is on its new monitor, Omarchy reconciles once both are done, and that comes before the steps
+/// that show each monitor's workspace (which recreate one that is gone: Omarchy must first put
+/// back what it merged under that number).
+pub fn withOmarchy(arena: std.mem.Allocator, steps: []const Step, swap: ?[]const u8, swap_before: Step.Kind, hold: []const u8, release: []const u8) ![]Step {
+    var out: std.ArrayList(Step) = .empty;
+    try out.ensureTotalCapacity(arena, steps.len + 3);
+    out.appendAssumeCapacity(.{ .cmd = hold, .critical = false, .kind = .hold });
+    out.appendSliceAssumeCapacity(steps);
+    var all = try out.toOwnedSlice(arena);
+    if (swap) |cmd| all = try insertBefore(arena, all, swap_before, .{ .cmd = cmd, .critical = false, .kind = .blocks });
+    return insertBefore(arena, all, .focus, .{ .cmd = release, .critical = false, .kind = .hold });
 }
 
 /// Size (or create) the RDP output, move workspaces onto it, disable the physical monitors, then
@@ -68,8 +86,8 @@ pub fn planEnter(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, 
     }
     if (try darkenStep(arena, monitors)) |st| try steps.append(arena, st);
     if (deskWorkspace(monitors)) |ws| {
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, rdp_output_name)), .critical = false });
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false });
+        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, rdp_output_name)), .critical = false, .kind = .focus });
+        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false, .kind = .focus });
     }
     return steps.toOwnedSlice(arena);
 }
@@ -160,8 +178,8 @@ pub fn planRestoreOutputs(arena: std.mem.Allocator, monitors_in: []const hypr.Mo
             if (!isPhysical(m) or m.disabled or m.workspace.len == 0 or m.focused != focused_pass) continue;
             const ws: hypr.WorkspaceState = .{ .id = m.workspace_id, .name = m.workspace, .monitor = m.name };
             if (ws.isSpecial()) continue;
-            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, m.name)), .critical = false });
-            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false });
+            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, m.name)), .critical = false, .kind = .focus });
+            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false, .kind = .focus });
         }
     }
     for (rdp_outputs) |name|
@@ -264,8 +282,8 @@ pub fn planEnterOutputs(arena: std.mem.Allocator, monitors: []const hypr.Monitor
             const m = monitors[i];
             const ws: hypr.WorkspaceState = .{ .id = m.workspace_id, .name = m.workspace, .monitor = m.name };
             if (ws.isSpecial()) continue;
-            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, plan.outputs[o].name())), .critical = false });
-            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false });
+            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, plan.outputs[o].name())), .critical = false, .kind = .focus });
+            try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusWorkspaceHere(&buf, ws)), .critical = false, .kind = .focus });
         }
     }
     return steps.toOwnedSlice(arena);
@@ -784,6 +802,38 @@ test "omarchy's blocks: taken once the workspaces are on RDP-1, before the desk 
     // Nothing of the kind: last.
     const none = try insertBefore(a, &.{.{ .cmd = "x", .critical = false }}, .darken, .{ .cmd = "y", .critical = false });
     try std.testing.expectEqualStrings("y", none[1].cmd);
+}
+
+test "omarchy around entering and leaving: held, blocks swapped with every workspace moved, released before the focus" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mons = snapshotFixture();
+    const wss = workspacesFixture();
+    const enter = try withOmarchy(a, try planEnter(a, &mons, &wss, .{ .width = 1920, .height = 1080, .scale = 1.25 }), "take", .darken, "hold", "release");
+    try std.testing.expectEqualStrings("hold", enter[0].cmd);
+    const take = indexOf(enter, "take").?;
+    const dark = indexOf(enter, "disabled = true").?;
+    const release = indexOf(enter, "release").?;
+    const focus = indexOf(enter, "focus({ monitor").?;
+    try std.testing.expect(indexOf(enter, "output create").? < take);
+    try std.testing.expect(indexOf(enter, "\"1\", monitor = \"RDP-1\"").? < take);
+    try std.testing.expect(take < dark and dark < release and release + 1 == focus);
+    try std.testing.expectEqual(Step.Kind.hold, enter[release].kind);
+
+    const leave = try withOmarchy(a, try planRestore(a, &mons, &wss), "give", .focus, "hold", "release");
+    try std.testing.expectEqualStrings("hold", leave[0].cmd);
+    const give = indexOf(leave, "give").?;
+    const back = indexOf(leave, "workspace.move({ workspace = \"1\", monitor = \"eDP-1\"").?;
+    const rel = indexOf(leave, "release").?;
+    try std.testing.expect(back < give and give + 1 == rel);
+    try std.testing.expect(rel < indexOf(leave, "focus({ monitor").?);
+    try std.testing.expectEqualStrings("output remove RDP-1", leave[leave.len - 1].cmd);
+    try std.testing.expect(rel < leave.len - 1);
+    // Without focus steps (a relayout): released last, after the outputs went.
+    const relayout = try withOmarchy(a, &.{ .{ .cmd = "move", .critical = false }, .{ .cmd = "output remove RDP-2", .critical = false, .kind = .remove_output } }, "give", .remove_output, "hold", "release");
+    try std.testing.expectEqual(@as(usize, 5), relayout.len);
+    for ([_][]const u8{ "hold", "move", "give", "output remove RDP-2", "release" }, relayout) |want, st| try std.testing.expectEqualStrings(want, st.cmd);
 }
 
 test "restore: exact modes with disabled=false, workspaces back (active last), RDP output removed last" {
