@@ -1,7 +1,9 @@
 //! A machine without a monitor (a mini PC on a shelf) that signs in by itself at boot would sit
 //! unlocked until the first remote session ended: open to whoever plugs in a screen and a
 //! keyboard. So when omastation starts with no physical monitor lit it locks the session, and
-//! listens once the lock screen says it holds; the first client unlocks it with its NLA
+//! listens once the lock screen says it holds. With no screen at all, Omarchy's lock is armed
+//! but pending ("no-real-screen"): it engages the moment any screen appears, a monitor plugged
+//! in or the first client's RDP-1, which omastation then unlocks with the client's NLA
 //! credentials, as after any disconnect. A desk with a monitor lit is left as it is.
 
 const std = @import("std");
@@ -37,6 +39,12 @@ const Status = struct {
     locked: bool = false,
     requested: bool = false,
     pending: bool = false,
+    realScreens: u32 = 1,
+
+    /// Held on every screen, or armed for the first one when there is none.
+    fn holds(s: Status) bool {
+        return s.secure or (s.locked and s.pending and s.realScreens == 0);
+    }
 };
 
 /// What the lock screen says; null if it did not answer (not running yet, or another locker).
@@ -65,8 +73,11 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
         const status = queryStatus(gpa, o.status_command);
         if (status) |s| {
             answered = true;
-            if (s.secure) {
-                log.info("no monitor at the desk: the session is locked until a client signs in", .{});
+            if (s.holds()) {
+                if (s.secure)
+                    log.info("no monitor at the desk: the session is locked until a client signs in", .{})
+                else
+                    log.info("no screen at all: the session's lock engages with the first one (a monitor, or a client's), until a client signs in", .{});
                 return .locked;
             }
         }
@@ -127,7 +138,12 @@ test "headless: no physical monitor lit" {
 test "the lock screen's status" {
     const gpa = std.testing.allocator;
     const s = parseStatus(gpa, "{\"locked\":true,\"requested\":true,\"pending\":false,\"sessionLocked\":true,\"secure\":true,\"realScreens\":1}").?;
-    try std.testing.expect(s.secure and s.locked and s.requested and !s.pending);
-    try std.testing.expect(!parseStatus(gpa, "{\"locked\":false}").?.secure);
+    try std.testing.expect(s.secure and s.locked and s.requested and !s.pending and s.holds());
+    try std.testing.expect(!parseStatus(gpa, "{\"locked\":false}").?.holds());
+    // Omarchy 4.5 with no screen at all: armed, engaging with the first screen.
+    const armed = parseStatus(gpa, "{\"locked\":true,\"requested\":true,\"pending\":true,\"sessionLocked\":false,\"secure\":false,\"realScreens\":0,\"lastEvent\":\"lock-pending: no-real-screen\"}").?;
+    try std.testing.expect(armed.holds());
+    // Pending with a screen: not yet.
+    try std.testing.expect(!parseStatus(gpa, "{\"locked\":true,\"pending\":true,\"secure\":false,\"realScreens\":1}").?.holds());
     try std.testing.expectEqual(@as(?Status, null), parseStatus(gpa, "omarchy-shell is not running"));
 }
