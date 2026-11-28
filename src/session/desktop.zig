@@ -392,8 +392,8 @@ pub const Desktop = struct {
             try console.withOmarchy(arena, outputs_steps, take, .darken, wsblocks.hold_command, wsblocks.release_command)
         else
             outputs_steps;
-        // No desk: FALLBACK's floating windows keep their places on RDP-1.
-        const steps = if (headless.isHeadless(d.monitors)) try headless.withFloatsKept(arena, with_omarchy) else with_omarchy;
+        // No desk: FALLBACK hands its workspaces back under their numbers, floating windows in place.
+        const steps = if (headless.isHeadless(d.monitors)) try headless.withFallbackTakenBack(arena, with_omarchy) else with_omarchy;
         for (steps) |st| {
             d.hyprCommand(st.cmd) catch |err| {
                 if (st.kind == .blocks) {
