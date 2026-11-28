@@ -20,7 +20,9 @@
 //! it) is moved there and shown, its floating windows where they were: windows opened while
 //! nobody is connected open on it, and every number holds when a client comes. Hyprland brings
 //! it back onto RDP-1 before RDP-1 has a position, a pixel up and left: the session puts
-//! FALLBACK's floating windows back where they were.
+//! FALLBACK's floating windows back where they were. A config reload meanwhile (Hyprland reloads
+//! as a plugin is loaded, so at each start of omastation) has Omarchy take that workspace into
+//! FALLBACK's block: omastation gives the number back (`unmerge_command`).
 
 const std = @import("std");
 const c = @import("c");
@@ -148,19 +150,11 @@ fn bringUpFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator) void {
     log.info("no output at all: Hyprland's fallback output is up, for windows opened before a client connects", .{});
 }
 
-/// A step before the RDP outputs go: the workspace RDP-1 shows, for `show_on_fallback_command`,
-/// and where each floating window is on its RDP output, for the next session's
-/// `put_back_floats_command` (FALLBACK, 1920x1080, keeps a window of a larger output at its edge,
-/// and one on a workspace with no monitor comes back wrapped to the next output's size). Kept in
-/// Hyprland's Lua state; a step of omastation-recover's plan too.
+/// A step before the RDP outputs go: the workspace RDP-1 shows, kept in Hyprland's Lua state for
+/// `show_on_fallback_command` (a step of omastation-recover's plan too).
 pub const remember_shown_command = "eval local m = hl.get_monitor(\"RDP-1\") local w = m and m.active_workspace " ++
     "omastation_shown = nil " ++
-    "if w and not w.special then omastation_shown = w.id > 0 and tostring(w.id) or (\"name:\" .. w.name) end " ++
-    "omastation_places = {} " ++
-    "for _, c in ipairs(hl.get_windows()) do " ++
-    "local cm = c.floating and c.monitor " ++
-    "if cm and cm.name:match(\"^RDP%-\") then omastation_places[c.address] = { m = cm.name, x = c.at.x - cm.x, y = c.at.y - cm.y } end " ++
-    "end";
+    "if w and not w.special then omastation_shown = w.id > 0 and tostring(w.id) or (\"name:\" .. w.name) end";
 
 /// The step after them: FALLBACK shows that workspace, moved over (with no monitor, it would not
 /// be focused) or recreated if it went. It runs in Hyprland on a timer, 50 ms on and then every
@@ -239,26 +233,20 @@ pub const unmerge_command = "eval local M = o and o.workspaces " ++
     "end " ++
     "if n > 0 and type(save_merged) == \"function\" then save_merged() end";
 
-/// A step before a session creates RDP-1 with no desk: the floating windows to put back on it,
-/// where they were in the last session (`remember_shown_command`), else (opened since, or the
-/// places lost to a config reload) where they are on FALLBACK.
+/// A step before a session creates RDP-1 with no desk: the floating windows on FALLBACK and their
+/// places on it, for `put_back_floats_command`.
 pub const remember_floats_command = "eval omastation_floats = {} " ++
-    "local places = omastation_places or {} omastation_places = nil " ++
     "local fb = hl.get_monitor(\"FALLBACK\") " ++
-    "for _, c in ipairs(hl.get_windows()) do " ++
-    "if c.floating then " ++
-    "local p = places[c.address] " ++
-    "if p then omastation_floats[#omastation_floats + 1] = { a = c.address, m = p.m, x = p.x, y = p.y } " ++
-    "elseif fb and c.monitor and c.monitor.name == \"FALLBACK\" then omastation_floats[#omastation_floats + 1] = { a = c.address, x = c.at.x - fb.x, y = c.at.y - fb.y } end " ++
-    "end " ++
-    "end";
+    "if fb then for _, c in ipairs(hl.get_windows()) do " ++
+    "if c.floating and c.monitor and c.monitor.name == \"FALLBACK\" then " ++
+    "omastation_floats[#omastation_floats + 1] = { a = c.address, x = c.at.x - fb.x, y = c.at.y - fb.y } end " ++
+    "end end";
 
-/// The step after the session's outputs are made: those windows at those places on the RDP output
-/// they are on (the one they were on, for a place from the last session). Hyprland brings the
-/// workspace an output showed back onto it as it connects, before it has a position ((-1,-1),
-/// "unset"), so floating windows came a pixel up and left each session. A place outside the
-/// output (a smaller client this time) is left to window_fit. On a Hyprland timer, until the
-/// output has its position (1 s at most).
+/// The step after the session's outputs are made: those windows at the same places on the RDP
+/// output they are on. Hyprland brings the workspace an output showed back onto it as it
+/// connects, before it has a position ((-1,-1), "unset"), so floating windows came a pixel up and
+/// left each session. A place outside the output (a smaller client this time) is left to
+/// window_fit. On a Hyprland timer, until the output has its position (1 s at most).
 pub const put_back_floats_command = "eval local saved = omastation_floats omastation_floats = nil " ++
     "if not saved or #saved == 0 then return end " ++
     "local tries = 0 " ++
@@ -267,7 +255,7 @@ pub const put_back_floats_command = "eval local saved = omastation_floats omasta
     "for _, f in ipairs(saved) do " ++
     "local c = hl.get_window(\"address:\" .. f.a) " ++
     "local m = c and c.floating and c.monitor " ++
-    "if m and m.name:match(\"^RDP%-\") and (not f.m or f.m == m.name) then " ++
+    "if m and m.name:match(\"^RDP%-\") then " ++
     "if m.x == -1 and m.y == -1 then " ++
     "if tries < 10 then hl.timer(put, { type = \"oneshot\", timeout = 100 }) end " ++
     "return end " ++
