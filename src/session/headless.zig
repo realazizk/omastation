@@ -257,6 +257,8 @@ pub fn checkFallbackShows(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, ws: hypr
     while (nowMs() - start < timeout_ms) {
         _ = arena.reset(.retain_capacity);
         const ms = hypr.monitors(ipc, arena.allocator()) catch &.{};
+        // A session already back: FALLBACK is gone, and nothing opens there.
+        for (ms) |m| if (hypr.isRdpOutput(m.name)) return true;
         for (ms) |m| {
             if (!hypr.isFallback(m.name)) continue;
             if (std.mem.eql(u8, m.workspace, ws.name)) return true;
