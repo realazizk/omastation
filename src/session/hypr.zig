@@ -909,6 +909,18 @@ pub fn formatFocusMonitor(buf: []u8, monitor: []const u8) error{NoSpaceLeft}![]c
     return std.fmt.bufPrint(buf, "eval hl.dispatch(hl.dsp.focus({{ monitor = {s} }}))", .{try luaString(&q, monitor)});
 }
 
+/// `monitor` focused and showing `w` (recreated if it went), in one command: between two, focus
+/// can move (the pointer under follow_mouse, Omarchy refocusing a window as it reconciles) and
+/// `w` is then shown "here" on another monitor, which swaps the two monitors' workspaces when `w`
+/// is visible on that one. A failed focus of the monitor is not reported; the workspace's is.
+pub fn formatFocusWorkspaceOn(buf: []u8, monitor: []const u8, w: WorkspaceState) error{NoSpaceLeft}![]const u8 {
+    var sel_buf: [256]u8 = undefined;
+    var q: [600]u8 = undefined;
+    var mq: [300]u8 = undefined;
+    const sel = try workspaceSelector(&sel_buf, w);
+    return std.fmt.bufPrint(buf, "eval pcall(hl.dispatch, hl.dsp.focus({{ monitor = {s} }})) hl.dispatch(hl.dsp.focus({{ workspace = {s}, on_current_monitor = true }}))", .{ try luaString(&mq, monitor), try luaString(&q, sel) });
+}
+
 /// Recreates `w` if it was destroyed (Hyprland drops empty workspaces that are not shown).
 pub fn formatFocusWorkspaceHere(buf: []u8, w: WorkspaceState) error{NoSpaceLeft}![]const u8 {
     var sel_buf: [256]u8 = undefined;
