@@ -5,6 +5,12 @@
 //! but pending ("no-real-screen"): it engages the moment any screen appears, a monitor plugged
 //! in or the first client's RDP-1, which omastation then unlocks with the client's NLA
 //! credentials, as after any disconnect. A desk with a monitor lit is left as it is.
+//!
+//! Hyprland started with nothing plugged in has no output at all: no workspace, and a window
+//! opened finds no monitor (foot: "no monitors available") and never shows. RDP-1 created and
+//! removed again leaves Hyprland's FALLBACK in its place, as after any session: windows open from
+//! then on (in RDP-1's Omarchy block, so the first session does not renumber them), and the lock
+//! screen has a screen to hold.
 
 const std = @import("std");
 const c = @import("c");
@@ -66,6 +72,7 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
         return .unknown;
     };
     if (!isHeadless(monitors)) return .not_headless;
+    if (monitors.len == 0) bringUpFallback(ipc, gpa);
     const start = nowMs();
     var next_request: i64 = start;
     var answered = false;
@@ -98,6 +105,33 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
         log.warn("no monitor at the desk, and the lock screen never answered `{s}`: the session may stay open until a client signs in and leaves", .{o.status_command});
     }
     return .gave_up;
+}
+
+/// RDP-1 created and removed: Hyprland then keeps its FALLBACK output.
+fn bringUpFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator) void {
+    ipc.command(gpa, "output create headless RDP-1") catch |err| {
+        log.warn("no output at all, and none could be created ({t}): windows opened before a client connects find no monitor", .{err});
+        return;
+    };
+    _ = waitFor(ipc, gpa, "RDP-1", 2000);
+    ipc.command(gpa, "output remove RDP-1") catch |err| log.warn("removing the boot output failed: {t}", .{err});
+    if (waitFor(ipc, gpa, "FALLBACK", 3000))
+        log.info("no output at all: Hyprland's fallback output is up, for windows opened before a client connects", .{})
+    else
+        log.warn("no output at all, and Hyprland's fallback output did not come up: windows opened before a client connects find no monitor", .{});
+}
+
+/// Until `name` is among the outputs, at most `timeout_ms`.
+fn waitFor(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, name: []const u8, timeout_ms: i64) bool {
+    const start = nowMs();
+    while (nowMs() - start < timeout_ms) {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const ms = hypr.monitors(ipc, arena.allocator()) catch &.{};
+        for (ms) |m| if (std.mem.eql(u8, m.name, name)) return true;
+        sleepMs(50);
+    }
+    return false;
 }
 
 fn queryStatus(gpa: std.mem.Allocator, cmd: [:0]const u8) ?Status {
