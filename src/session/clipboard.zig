@@ -35,6 +35,11 @@ pub const Options = struct {
     timeout_ms: u32 = 10_000,
     /// A client request unanswered this long fails; `clientProgress` extends it.
     client_timeout_ms: u32 = 30_000,
+    /// A Format Data Request the client has not begun to answer this long fails, and pastes of
+    /// that copy fail at once until the client answers or copies again: each paste blocks its
+    /// application meanwhile (Qt's freeze for a second per type tried), so a client that has
+    /// stopped answering would stall the desktop at every focus change.
+    client_answer_ms: u32 = 2_000,
     /// Pastes waiting or being written at once; more are refused.
     max_pastes: usize = 16,
     /// Where client file copies are mounted or staged; default $XDG_RUNTIME_DIR/omastation/clipboard.
@@ -221,9 +226,15 @@ const Paste = struct {
 const Fetch = struct {
     format_id: u32,
     gen: u64,
-    purpose: enum { data, file_list },
+    purpose: Purpose,
     deadline: u64,
+
+    const Purpose = enum { data, file_list };
 };
+
+/// A Format Data Request the client left unanswered: still pending at the client's side, so a
+/// late answer is taken; pastes of Format List `gen` fail at once meanwhile.
+const Unanswered = struct { gen: u64, format_id: u32, purpose: Fetch.Purpose };
 
 /// The last Format Data Response (for the client's Format List `gen`).
 const Cache = struct { gen: u64, format_id: u32, data: []u8 };
@@ -304,6 +315,7 @@ pub const Bridge = struct {
     offers: []cliprdr.MimeOffer = &.{},
     pastes: std.ArrayList(Paste) = .empty,
     fetch: ?Fetch = null,
+    unanswered: ?Unanswered = null,
     cache: ?Cache = null,
     staging: ?Staging = null,
     staged: ?Staged = null,
@@ -525,6 +537,11 @@ pub const Bridge = struct {
 
     fn clientDeadline(b: *const Bridge) u64 {
         return b.nowMs() + b.opts.client_timeout_ms;
+    }
+
+    /// For a Format Data Request until its answer begins (clientProgress).
+    fn answerDeadline(b: *const Bridge) u64 {
+        return b.nowMs() + @min(b.opts.client_answer_ms, b.opts.client_timeout_ms);
     }
 
     fn localOffer(b: *const Bridge) ?*wl.data_control.Offer {
@@ -762,6 +779,13 @@ pub const Bridge = struct {
     fn onRemoteFormats(b: *Bridge, formats: []const cliprdr.Format) Error!void {
         const first = !b.synced;
         b.synced = true;
+        // The client answers again: a new copy. Its old request is dropped (a late answer would
+        // be taken for the next one: responses carry no format ID).
+        if (b.unanswered != null) {
+            b.unanswered = null;
+            b.srv.cancelDataRequest();
+            log.info("the client copied again: its clipboard is offered to pastes again", .{});
+        }
         b.remote_gen += 1;
         b.dropCache();
         try b.retireTree();
@@ -859,6 +883,7 @@ pub const Bridge = struct {
                 p.writer = .{ .fd = p.fd, .data = data, .deadline = b.deadline() };
                 return true;
             };
+            if (b.unanswered) |u| if (u.gen == p.gen) return true;
             if (b.staging != null or b.fetch != null or b.listing != null) return false;
             if (p.gen != b.remote_gen) return true;
             if (try b.ensureTree() != null) return !try b.startListing(p.format);
@@ -879,6 +904,8 @@ pub const Bridge = struct {
             p.writer = .{ .fd = p.fd, .data = data, .deadline = b.deadline() };
             return true;
         };
+        // The client left this copy's request unanswered: failing now keeps the paster from waiting.
+        if (b.unanswered) |u| if (u.gen == p.gen) return true;
         if (b.fetch != null) return false;
         if (p.gen != b.remote_gen) return true;
         // 3.1.4.2, 3.1.5.4.1.
@@ -886,18 +913,19 @@ pub const Bridge = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return true,
         };
-        b.fetch = .{ .format_id = p.format.id, .gen = p.gen, .purpose = .data, .deadline = b.clientDeadline() };
+        b.fetch = .{ .format_id = p.format.id, .gen = p.gen, .purpose = .data, .deadline = b.answerDeadline() };
         return false;
     }
 
     /// Fails the waiting pastes of Format List `gen`: the file pastes, or those of `format_id`.
-    fn failPastes(b: *Bridge, gen: u64, what: union(enum) { files, format: u32 }) void {
+    fn failPastes(b: *Bridge, gen: u64, what: union(enum) { files, format: u32, all }) void {
         var i: usize = 0;
         while (i < b.pastes.items.len) {
             const p = &b.pastes.items[i];
             const hit = p.writer == null and p.gen == gen and switch (what) {
                 .files => p.format.isFileList(),
                 .format => |id| !p.format.isFileList() and p.format.id == id,
+                .all => true,
             };
             if (hit) b.removePaste(i) else i += 1;
         }
@@ -905,7 +933,7 @@ pub const Bridge = struct {
 
     /// 3.1.5.4.4.
     fn onDataResponse(b: *Bridge, ok: bool, data: []const u8) Error!void {
-        const f = b.fetch orelse return;
+        const f = b.fetch orelse return b.onLateResponse(ok, data);
         b.fetch = null;
         switch (f.purpose) {
             .data => {
@@ -923,15 +951,35 @@ pub const Bridge = struct {
         try b.servePastes();
     }
 
+    /// The answer to a request that timed out unanswered: the client is back.
+    fn onLateResponse(b: *Bridge, ok: bool, data: []const u8) Error!void {
+        const u = b.unanswered orelse return;
+        b.unanswered = null;
+        log.info("the client answered the Format Data Request for format {d} late: its clipboard is offered to pastes again", .{u.format_id});
+        if (u.purpose == .data and ok and u.gen == b.remote_gen and data.len <= b.opts.max_data_len) {
+            const copy = try b.gpa.dupe(u8, data);
+            b.dropCache();
+            b.cache = .{ .gen = u.gen, .format_id = u.format_id, .data = copy };
+        }
+        try b.servePastes();
+    }
+
     fn checkTimeouts(b: *Bridge) Error!void {
         const now = b.nowMs();
         if (b.fetch) |f| if (now >= f.deadline) {
-            log.warn("the client did not answer the Format Data Request for format {d}", .{f.format_id});
-            b.srv.cancelDataRequest();
             b.fetch = null;
             switch (f.purpose) {
-                .data => b.failPastes(f.gen, .{ .format = f.format_id }),
-                .file_list => try b.failStaging(),
+                .data => {
+                    // Still pending at the client: a late answer is taken (onLateResponse).
+                    log.warn("the client did not answer the Format Data Request for format {d}: pastes of its clipboard fail at once until it answers or copies again", .{f.format_id});
+                    b.unanswered = .{ .gen = f.gen, .format_id = f.format_id, .purpose = f.purpose };
+                    b.failPastes(f.gen, .all);
+                },
+                .file_list => {
+                    log.warn("the client did not answer the Format Data Request for format {d}", .{f.format_id});
+                    b.srv.cancelDataRequest();
+                    try b.failStaging();
+                },
             }
             try b.servePastes();
         };
@@ -1885,4 +1933,146 @@ test "with CB_CAN_LOCK_CLIPDATA a lock keeps the files of a selection gone since
     try std.testing.expectError(error.ResponseFailed, testFileContents(b, 3));
     try testClientPdu(b, cliprdr.encodeUnlockClipdata, .{5});
     try std.testing.expectEqual(@as(usize, 0), b.locks.items.len);
+}
+
+var test_clock_ms: u64 = 0;
+fn testClock() u64 {
+    return test_clock_ms;
+}
+
+/// A bridge whose client announced Unicode text, on the test clock.
+fn testTextBridge(gpa: Allocator, io: std.Io) !*Bridge {
+    test_clock_ms = 1_000_000;
+    const b = try Bridge.create(gpa, null, .{ .io = io, .active = true, .now_ms = testClock });
+    errdefer b.destroy();
+    try b.start();
+    try testClientPdu(b, cliprdr.encodeCaps, .{cliprdr.GeneralCapability{ .flags = cliprdr.CB_USE_LONG_FORMAT_NAMES }});
+    try testClientPdu(b, cliprdr.encodeFormatList, .{ &[_]cliprdr.Format{.{ .id = cliprdr.CF_UNICODETEXT }}, cliprdr.NameEncoding.long });
+    return b;
+}
+
+/// An application pasting text from the client's copy: the read end of its pipe.
+fn testPaste(b: *Bridge) !sys.Fd {
+    const fds = try sys.pipe();
+    try b.onSend(.{ .tag = b.remote_gen, .mime = try b.gpa.dupe(u8, cliprdr.mime_text_utf8), .fd = fds[1] });
+    return fds[0];
+}
+
+/// The format of the only PDU in `outgoing` if it is a Format Data Request, else null.
+fn testRequested(b: *const Bridge) !?u32 {
+    var m: Messages = .{ .rest = b.outgoing() };
+    const pdu = m.next() orelse return null;
+    try std.testing.expect(m.next() == null);
+    return cliprdr.decodeFormatDataRequest(pdu) catch null;
+}
+
+/// What a pasting application read before its pipe closed; error.WouldBlock while open and empty.
+fn testRead(fd: sys.Fd, buf: []u8) ![]const u8 {
+    try sys.setNonBlocking(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = try sys.readNonBlock(fd, buf[n..]) orelse {
+            if (n == 0) return error.WouldBlock;
+            break;
+        };
+        if (got == 0) break;
+        n += got;
+    }
+    return buf[0..n];
+}
+
+/// CF_UNICODETEXT as a client sends it: UTF-16LE with its NUL.
+fn testUtf16(comptime text: []const u8) []const u8 {
+    return std.mem.sliceAsBytes(std.unicode.utf8ToUtf16LeStringLiteral(text ++ "\x00")[0..]);
+}
+
+fn testResponse(b: *Bridge, data: ?[]const u8) !void {
+    try testClientPdu(b, cliprdr.encodeFormatDataResponse, .{data});
+}
+
+test "a client that does not answer: one paste waits client_answer_ms, the next ones fail at once, a late answer is served" {
+    const gpa = std.testing.allocator;
+    const b = try testTextBridge(gpa, std.testing.io);
+    defer b.destroy();
+    var buf: [64]u8 = undefined;
+
+    const first = try testPaste(b);
+    defer sys.close(first);
+    try sys.setNonBlocking(first);
+    b.clearOutgoing();
+    try b.service();
+    try std.testing.expectEqual(@as(?u32, cliprdr.CF_UNICODETEXT), try testRequested(b));
+    // Waiting for the client: the application is blocked on its pipe.
+    test_clock_ms += b.opts.client_answer_ms - 1;
+    try b.service();
+    try std.testing.expectError(error.WouldBlock, testRead(first, &buf));
+    try std.testing.expectEqual(@as(i32, 1), b.timeoutMs());
+    // No answer in time: the paste fails (its pipe closes empty).
+    test_clock_ms += 1;
+    try b.service();
+    try std.testing.expectEqualStrings("", try testRead(first, &buf));
+    try std.testing.expectEqual(@as(usize, 0), b.pastes.items.len);
+
+    // Pastes of the same copy fail at once, without another request.
+    b.clearOutgoing();
+    const second = try testPaste(b);
+    defer sys.close(second);
+    try b.service();
+    try std.testing.expectEqual(@as(?u32, null), try testRequested(b));
+    try std.testing.expectEqualStrings("", try testRead(second, &buf));
+    try std.testing.expectEqual(@as(i32, -1), b.timeoutMs());
+
+    // The client answers after all: that answer is the copy's data from now on.
+    try testResponse(b, testUtf16("late"));
+    const third = try testPaste(b);
+    defer sys.close(third);
+    b.clearOutgoing();
+    try b.service();
+    try std.testing.expectEqual(@as(?u32, null), try testRequested(b));
+    try std.testing.expectEqualStrings("late", try testRead(third, &buf));
+}
+
+test "a client that does not answer offers its clipboard again when it copies again" {
+    const gpa = std.testing.allocator;
+    const b = try testTextBridge(gpa, std.testing.io);
+    defer b.destroy();
+    var buf: [64]u8 = undefined;
+    const first = try testPaste(b);
+    defer sys.close(first);
+    try b.service();
+    test_clock_ms += b.opts.client_answer_ms;
+    try b.service();
+    try std.testing.expectEqualStrings("", try testRead(first, &buf));
+
+    // A new copy: its pastes are requested again, and answered.
+    try testClientPdu(b, cliprdr.encodeFormatList, .{ &[_]cliprdr.Format{.{ .id = cliprdr.CF_UNICODETEXT }}, cliprdr.NameEncoding.long });
+    const second = try testPaste(b);
+    defer sys.close(second);
+    b.clearOutgoing();
+    try b.service();
+    try std.testing.expectEqual(@as(?u32, cliprdr.CF_UNICODETEXT), try testRequested(b));
+    try testResponse(b, testUtf16("again"));
+    try b.service();
+    try std.testing.expectEqualStrings("again", try testRead(second, &buf));
+}
+
+test "an answer that has begun is given client_timeout_ms, not client_answer_ms" {
+    const gpa = std.testing.allocator;
+    const b = try testTextBridge(gpa, std.testing.io);
+    defer b.destroy();
+    var buf: [64]u8 = undefined;
+    const fd = try testPaste(b);
+    defer sys.close(fd);
+    try sys.setNonBlocking(fd);
+    try b.service();
+    // The first chunk of a large answer.
+    test_clock_ms += b.opts.client_answer_ms - 100;
+    b.clientProgress();
+    test_clock_ms += b.opts.client_answer_ms;
+    try b.service();
+    try std.testing.expectEqual(@as(usize, 1), b.pastes.items.len);
+    try std.testing.expectError(error.WouldBlock, testRead(fd, &buf));
+    try testResponse(b, testUtf16("big"));
+    try b.service();
+    try std.testing.expectEqualStrings("big", try testRead(fd, &buf));
 }
