@@ -22,7 +22,31 @@ pub const Step = struct {
     critical: bool,
     /// Wait for monitor `cmd` to be enabled: Hyprland applies monitor rules asynchronously.
     wait_on: bool = false,
+    kind: Kind = .other,
+
+    pub const Kind = enum {
+        other,
+        /// A physical monitor switched off.
+        darken,
+        /// An RDP output removed.
+        remove_output,
+        /// Omarchy's workspace blocks taken or given back (wsblocks.zig).
+        blocks,
+    };
 };
+
+/// `step` before the first step of `kind` (or last): each workspace on its monitor by then, a
+/// command that needs it (wsblocks.zig) goes there.
+pub fn insertBefore(arena: std.mem.Allocator, steps: []const Step, kind: Step.Kind, step: Step) ![]Step {
+    const at = for (steps, 0..) |st, i| {
+        if (st.kind == kind) break i;
+    } else steps.len;
+    const out = try arena.alloc(Step, steps.len + 1);
+    @memcpy(out[0..at], steps[0..at]);
+    out[at] = step;
+    @memcpy(out[at + 1 ..], steps[at..]);
+    return out;
+}
 
 /// Size (or create) the RDP output, move workspaces onto it, disable the physical monitors, then
 /// show the desk's workspace. Workspaces move first so no window is stranded on a dark output.
@@ -42,7 +66,7 @@ pub fn planEnter(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, 
     }
     for (monitors) |m| {
         if (!isPhysical(m) or m.disabled) continue;
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true });
+        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true, .kind = .darken });
     }
     if (deskWorkspace(monitors)) |ws| {
         try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatFocusMonitor(&buf, rdp_output_name)), .critical = false });
@@ -126,7 +150,7 @@ pub fn planRestoreOutputs(arena: std.mem.Allocator, monitors_in: []const hypr.Mo
         }
     }
     for (rdp_outputs) |name|
-        try steps.append(arena, .{ .cmd = try std.fmt.allocPrint(arena, "output remove {s}", .{name}), .critical = false });
+        try steps.append(arena, .{ .cmd = try std.fmt.allocPrint(arena, "output remove {s}", .{name}), .critical = false, .kind = .remove_output });
     return steps.toOwnedSlice(arena);
 }
 
@@ -209,7 +233,7 @@ pub fn planEnterOutputs(arena: std.mem.Allocator, monitors: []const hypr.Monitor
     }
     for (monitors) |m| {
         if (!isPhysical(m) or m.disabled) continue;
-        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true });
+        try steps.append(arena, .{ .cmd = try arena.dupe(u8, try hypr.formatMonitorOff(&buf, m.name)), .critical = true, .kind = .darken });
     }
     // Each output shows its first monitor's workspace (left to right), or the focused one's.
     var shown: [multimon.max_monitors]?usize = @splat(null);
@@ -278,7 +302,7 @@ pub fn planRelayout(arena: std.mem.Allocator, plan: *const multimon.SessionPlan,
     }
     for (current) |c| {
         if (!hypr.isRdpOutput(c.name) or planned(plan, c.name)) continue;
-        try steps.append(arena, .{ .cmd = try std.fmt.allocPrint(arena, "output remove {s}", .{c.name}), .critical = false });
+        try steps.append(arena, .{ .cmd = try std.fmt.allocPrint(arena, "output remove {s}", .{c.name}), .critical = false, .kind = .remove_output });
     }
     try steps.appendSlice(arena, try orderedOutputSteps(arena, plan, current));
     return steps.toOwnedSlice(arena);
@@ -729,6 +753,27 @@ test "stand-ins: each output's first desk monitor in reading order, the same as 
     l3.monitors[1] = .{ .left = 1600, .top = 0, .width = 1280, .height = 1024 };
     l3.monitors[2] = .{ .left = 2880, .top = 0, .width = 1280, .height = 1024 };
     try std.testing.expectEqualSlices(?usize, &.{ 0, 1, null }, try standIns(a, &mons, &(try multimon.planSession(&l3, .{ .base_x = rdpBaseX(&mons) }))));
+}
+
+test "omarchy's blocks: taken once the workspaces are on RDP-1, before the desk goes dark; given back before RDP-1 goes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mons = snapshotFixture();
+    const wss = workspacesFixture();
+    const enter = try insertBefore(a, try planEnter(a, &mons, &wss, .{ .width = 1920, .height = 1080, .scale = 1.25 }), .darken, .{ .cmd = "take", .critical = false, .kind = .blocks });
+    const take = indexOf(enter, "take").?;
+    try std.testing.expect(take > indexOf(enter, "output create").?);
+    for ([_][]const u8{ "\"1\", monitor", "\"2\", monitor", "\"4\", monitor", "\"name:notes\"" }) |sel| try std.testing.expect(indexOf(enter, sel).? < take);
+    try std.testing.expectEqual(take + 1, indexOf(enter, "disabled = true").?);
+    const leave = try insertBefore(a, try planRestore(a, &mons, &wss), .remove_output, .{ .cmd = "give", .critical = false, .kind = .blocks });
+    const give = indexOf(leave, "give").?;
+    try std.testing.expectEqual(leave.len - 2, give);
+    try std.testing.expectEqualStrings("output remove RDP-1", leave[leave.len - 1].cmd);
+    try std.testing.expect(indexOf(leave, "monitor = \"eDP-1\" }))").? < give);
+    // Nothing of the kind: last.
+    const none = try insertBefore(a, &.{.{ .cmd = "x", .critical = false }}, .darken, .{ .cmd = "y", .critical = false });
+    try std.testing.expectEqualStrings("y", none[1].cmd);
 }
 
 test "restore: exact modes with disabled=false, workspaces back (active last), RDP output removed last" {

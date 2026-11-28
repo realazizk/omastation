@@ -115,8 +115,9 @@ if [ -n "${HOME:-}" ] && [ -d "$links" ]; then
 	rmdir "$links" 2>/dev/null
 fi
 
-# Omarchy's per-monitor workspace blocks back as they were before the session, before the desk's
-# monitors light: one line, "eval LUA" (src/session/wsblocks.zig). Giving them back twice is harmless.
+# Omarchy's per-monitor workspace blocks as they were before the session: one line, "eval LUA"
+# (src/session/wsblocks.zig). The restore plan gives them back itself, once the workspaces are on
+# the desk and before the RDP outputs go; this is for when there is no plan. Twice is harmless.
 give_blocks() {
 	f=$state/omarchy-blocks
 	if [ -s "$f" ]; then
@@ -144,7 +145,6 @@ while [ $i -lt 50 ]; do
 	sleep 0.1
 	i=$((i + 1))
 done
-give_blocks
 if [ -s "$plan" ]; then
 	# One IPC command per line; "wait NAME" waits until that monitor is enabled.
 	while IFS= read -r step; do
@@ -173,9 +173,10 @@ if [ -s "$plan" ]; then
 		hyprctl eval "hl.device({ name = \"$k\", repeat_rate = $rate, repeat_delay = $delay })" >/dev/null 2>&1
 	done
 else
+	give_blocks
 	for o in $outputs; do hyprctl output remove "$o" >/dev/null; done
 	hyprctl reload >/dev/null
 fi
-rm -f "$plan"
+rm -f "$plan" "$state/omarchy-blocks"
 hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "on" }))' >/dev/null
 exit 0

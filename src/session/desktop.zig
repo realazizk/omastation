@@ -371,7 +371,7 @@ pub const Desktop = struct {
         if (d.events_fd < 0) log.warn("no Hyprland event socket: config reloads during a session will not be undone", .{});
         d.monitors = try hypr.monitors(&d.ipc, arena);
         d.workspaces = try hypr.workspaces(&d.ipc, arena);
-        const steps = if (d.layout) |*l| blk: {
+        const outputs_steps = if (d.layout) |*l| blk: {
             d.plan = multimon.planSession(l, .{ .base_x = console.rdpBaseX(d.monitors) }) catch return error.BadLayout;
             break :blk console.planEnterOutputs(arena, d.monitors, d.workspaces, &d.plan) catch |err| return planError(err);
         } else blk: {
@@ -382,11 +382,22 @@ pub const Desktop = struct {
                 .scale = d.fit.scale(),
             });
         };
-        // Before the RDP outputs exist: Omarchy places workspaces as each one comes.
         d.giveBackStale();
-        d.takeBlocks();
+        // Once the workspaces are on the RDP outputs, moved there by these steps rather than by
+        // Omarchy as an output comes (floating windows would stay where they were), and before
+        // the desk goes dark.
+        const steps = if (d.planBlocks()) |take|
+            try console.insertBefore(arena, outputs_steps, .darken, .{ .cmd = take, .critical = false, .kind = .blocks })
+        else
+            outputs_steps;
         for (steps) |st| {
             d.hyprCommand(st.cmd) catch |err| {
+                if (st.kind == .blocks) {
+                    log.warn("Omarchy's workspace blocks are left as they are ({t}): the desk's workspaces may show under other numbers in the session", .{err});
+                    d.blocks = &.{};
+                    d.removeBlocksFile();
+                    continue;
+                }
                 if (st.critical) {
                     // Nothing was shown remotely yet: restore without locking.
                     log.err("entering remote mode failed at `{s}`: {t}", .{ st.cmd, err });
@@ -762,40 +773,35 @@ pub const Desktop = struct {
         else
             try console.planRestore(a, d.monitors, d.workspaces);
         if (d.blocks.len == 0) return steps;
-        // Before the desk lights: Omarchy takes each monitor back to its own block as it comes.
-        const all = try a.alloc(console.Step, steps.len + 1);
-        all[0] = .{ .cmd = try wsblocks.formatCommand(a, d.blocks, .give), .critical = false };
-        @memcpy(all[1..], steps);
-        return all;
+        // Once the workspaces are back on the desk, and before the RDP outputs go: Omarchy then
+        // finds every workspace on the monitor whose block it is in.
+        return console.insertBefore(a, steps, .remove_output, .{ .cmd = try wsblocks.formatCommand(a, d.blocks, .give), .critical = false, .kind = .blocks });
     }
 
     /// Omarchy's per-monitor workspaces (wsblocks.zig): each RDP output takes the block of the desk
-    /// monitor it stands in for, so the desk's workspaces keep their numbers in the session.
-    fn takeBlocks(d: *Desktop) void {
+    /// monitor it stands in for, so the desk's workspaces keep their numbers in the session. The
+    /// command that does it; null when there is nothing to take.
+    fn planBlocks(d: *Desktop) ?[]const u8 {
         d.blocks = &.{};
-        const path = d.opts.omarchy_blocks_path orelse return;
+        const path = d.opts.omarchy_blocks_path orelse return null;
         const a = d.arena.allocator();
         // Missing: no Omarchy, or one without per-monitor workspaces.
-        const text = readSmallFile(a, path, 64 * 1024) orelse return;
-        const rows = wsblocks.parse(a, text) catch return;
-        const stand = console.standIns(a, d.monitors, &d.plan) catch return;
+        const text = readSmallFile(a, path, 64 * 1024) orelse return null;
+        const rows = wsblocks.parse(a, text) catch return null;
+        const stand = console.standIns(a, d.monitors, &d.plan) catch return null;
         var pairs: std.ArrayList(wsblocks.Pair) = .empty;
         for (stand, 0..) |maybe, o| {
             const i = maybe orelse continue;
-            pairs.append(a, .{ .rdp = d.plan.outputs[o].name(), .desk = d.monitors[i].name }) catch return;
+            pairs.append(a, .{ .rdp = d.plan.outputs[o].name(), .desk = d.monitors[i].name }) catch return null;
         }
-        const swaps = wsblocks.plan(a, rows, d.monitors, pairs.items) catch return;
-        if (swaps.len == 0) return;
-        const take = wsblocks.formatCommand(a, swaps, .take) catch return;
+        const swaps = wsblocks.plan(a, rows, d.monitors, pairs.items) catch return null;
+        if (swaps.len == 0) return null;
+        const take = wsblocks.formatCommand(a, swaps, .take) catch return null;
         // Recorded first, so a crash right after the take still gives them back.
-        d.writeBlocksFile(wsblocks.formatCommand(a, swaps, .give) catch return);
-        d.hyprCommand(take) catch |err| {
-            log.warn("Omarchy's workspace blocks are left as they are ({t}): the desk's workspaces may show under other numbers in the session", .{err});
-            d.removeBlocksFile();
-            return;
-        };
+        d.writeBlocksFile(wsblocks.formatCommand(a, swaps, .give) catch return null);
         d.blocks = swaps;
         for (swaps) |sw| log.info("{s} shows the workspaces of {s} under their own numbers (Omarchy's block {?d})", .{ sw.rdp, sw.take[1].identity, sw.take[0].block });
+        return take;
     }
 
     /// Blocks a session left taken (omastation stopped before it gave them back) go back first.
@@ -812,22 +818,19 @@ pub const Desktop = struct {
         d.removeBlocksFile();
     }
 
-    /// Outputs a relayout removes give their blocks back first: their desk monitors' workspaces then
-    /// wait on RDP-1 as Omarchy keeps those of an unplugged monitor, for that monitor to come back.
-    fn giveBackVanishing(d: *Desktop, plan: *const multimon.SessionPlan) void {
-        var arena = std.heap.ArenaAllocator.init(d.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
+    /// Outputs a relayout removes give their blocks back: their desk monitors' workspaces then wait
+    /// on RDP-1 as Omarchy keeps those of an unplugged monitor, for that monitor to come back.
+    /// The command; null when no output that took one goes.
+    fn vanishingBlocks(d: *const Desktop, a: std.mem.Allocator, plan: *const multimon.SessionPlan) ?[]const u8 {
         var gone: std.ArrayList(wsblocks.Swap) = .empty;
         for (d.blocks) |sw| {
             const kept = for (plan.outputs[0..plan.count]) |*o| {
                 if (std.mem.eql(u8, o.name(), sw.rdp)) break true;
             } else false;
-            if (!kept) gone.append(a, sw) catch return;
+            if (!kept) gone.append(a, sw) catch return null;
         }
-        if (gone.items.len == 0) return;
-        const cmd = wsblocks.formatCommand(a, gone.items, .give) catch return;
-        d.hyprCommand(cmd) catch |err| log.warn("giving Omarchy's workspace blocks back failed: {t}", .{err});
+        if (gone.items.len == 0) return null;
+        return wsblocks.formatCommand(a, gone.items, .give) catch null;
     }
 
     fn writeBlocksFile(d: *const Desktop, give: []const u8) void {
@@ -2079,11 +2082,13 @@ pub const Desktop = struct {
         const steps: []const console.Step = if (d.entered) blk: {
             const current = try hypr.monitors(&d.ipc, a);
             const wss: []const hypr.WorkspaceState = hypr.workspaces(&d.ipc, a) catch &.{};
-            break :blk console.planRelayout(a, &plan, current, wss) catch |err| return planError(err);
+            const moves = console.planRelayout(a, &plan, current, wss) catch |err| return planError(err);
+            // Their workspaces on RDP-1 by then, as with leaving.
+            const give = d.vanishingBlocks(a, &plan) orelse break :blk moves;
+            break :blk try console.insertBefore(a, moves, .remove_output, .{ .cmd = give, .critical = false, .kind = .blocks });
         } else &.{};
         const old_count = d.plan.count;
         d.dropOutputsFrom(plan.count);
-        if (d.entered) d.giveBackVanishing(&plan);
         for (steps) |st| {
             if (st.critical) {
                 d.hyprCommand(st.cmd) catch |err| {
