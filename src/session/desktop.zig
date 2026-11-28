@@ -386,10 +386,10 @@ pub const Desktop = struct {
         // Once the workspaces are on the RDP outputs, moved there by these steps rather than by
         // Omarchy as an output comes (floating windows would stay where they were), and before
         // the desk goes dark.
-        const steps = if (d.planBlocks()) |take|
+        const steps = try d.withOmarchyHeld(arena, if (d.planBlocks()) |take|
             try console.insertBefore(arena, outputs_steps, .darken, .{ .cmd = take, .critical = false, .kind = .blocks })
         else
-            outputs_steps;
+            outputs_steps);
         for (steps) |st| {
             d.hyprCommand(st.cmd) catch |err| {
                 if (st.kind == .blocks) {
@@ -772,10 +772,24 @@ pub const Desktop = struct {
             try console.planRestoreOutputs(a, d.monitors, d.workspaces, console.rdpOutputNames(a, &d.plan) catch &.{console.rdp_output_name})
         else
             try console.planRestore(a, d.monitors, d.workspaces);
-        if (d.blocks.len == 0) return steps;
+        if (d.blocks.len == 0) return d.withOmarchyHeld(a, steps);
         // Once the workspaces are back on the desk, and before the RDP outputs go: Omarchy then
         // finds every workspace on the monitor whose block it is in.
-        return console.insertBefore(a, steps, .remove_output, .{ .cmd = try wsblocks.formatCommand(a, d.blocks, .give), .critical = false, .kind = .blocks });
+        return d.withOmarchyHeld(a, try console.insertBefore(a, steps, .remove_output, .{ .cmd = try wsblocks.formatCommand(a, d.blocks, .give), .critical = false, .kind = .blocks }));
+    }
+
+    /// `steps` with Omarchy's reconciles held around them (wsblocks.hold_command): it sees the
+    /// outputs change hands once, finished.
+    fn withOmarchyHeld(d: *const Desktop, a: std.mem.Allocator, steps: []const console.Step) ![]console.Step {
+        const out = try a.alloc(console.Step, steps.len + @as(usize, if (d.opts.omarchy_blocks_path != null) 2 else 0));
+        if (d.opts.omarchy_blocks_path == null) {
+            @memcpy(out, steps);
+            return out;
+        }
+        out[0] = .{ .cmd = wsblocks.hold_command, .critical = false, .kind = .hold };
+        @memcpy(out[1 .. out.len - 1], steps);
+        out[out.len - 1] = .{ .cmd = wsblocks.release_command, .critical = false, .kind = .hold };
+        return out;
     }
 
     /// Omarchy's per-monitor workspaces (wsblocks.zig): each RDP output takes the block of the desk
@@ -2084,8 +2098,8 @@ pub const Desktop = struct {
             const wss: []const hypr.WorkspaceState = hypr.workspaces(&d.ipc, a) catch &.{};
             const moves = console.planRelayout(a, &plan, current, wss) catch |err| return planError(err);
             // Their workspaces on RDP-1 by then, as with leaving.
-            const give = d.vanishingBlocks(a, &plan) orelse break :blk moves;
-            break :blk try console.insertBefore(a, moves, .remove_output, .{ .cmd = give, .critical = false, .kind = .blocks });
+            const give = d.vanishingBlocks(a, &plan) orelse break :blk try d.withOmarchyHeld(a, moves);
+            break :blk try d.withOmarchyHeld(a, try console.insertBefore(a, moves, .remove_output, .{ .cmd = give, .critical = false, .kind = .blocks }));
         } else &.{};
         const old_count = d.plan.count;
         d.dropOutputsFrom(plan.count);

@@ -32,6 +32,8 @@ pub const Step = struct {
         remove_output,
         /// Omarchy's workspace blocks taken or given back (wsblocks.zig).
         blocks,
+        /// Omarchy's reconciles held or released (wsblocks.hold_command).
+        hold,
     };
 };
 

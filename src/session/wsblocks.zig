@@ -126,6 +126,29 @@ fn swapped(swaps: []const Swap, identity: []const u8) bool {
     return false;
 }
 
+/// Omarchy reconciles its workspaces at every monitor change, from inside Hyprland's event, while
+/// omastation is still moving workspaces and blocks: it would renumber them half way (merged
+/// records of an earlier session put back at the RDP output's creation, a workspace taken for a
+/// stray because its monitor goes dark next) and move workspaces of an output not yet placed,
+/// leaving their floating windows behind. So while the outputs change hands its reconciles are
+/// held, and run in order once every workspace is on its monitor and every block with it. The
+/// module's handlers call `o.workspaces.reconcile` through its table, which this wraps once per
+/// Lua state; a config reload makes a new one. Released after 10 s if omastation never does.
+pub const hold_command = "eval local M = o and o.workspaces " ++
+    "if type(M) ~= \"table\" or type(M.reconcile) ~= \"function\" then return end " ++
+    "if not omastation_reconcile then omastation_reconcile = M.reconcile " ++
+    "M.reconcile = function(added, gone) if omastation_hold then " ++
+    "omastation_held = omastation_held or {} table.insert(omastation_held, { added = added, gone = gone }) return end " ++
+    "return omastation_reconcile(added, gone) end end " ++
+    "omastation_release = function() if not omastation_hold then return end omastation_hold = false " ++
+    "local q = omastation_held or {} omastation_held = nil " ++
+    "for _, r in ipairs(q) do omastation_reconcile(r.added, r.gone) end end " ++
+    "omastation_hold = true omastation_hold_id = (omastation_hold_id or 0) + 1 " ++
+    "local id = omastation_hold_id " ++
+    "hl.timer(function() if omastation_hold_id == id then omastation_release() end end, { type = \"oneshot\", timeout = 10000 })";
+
+pub const release_command = "eval if omastation_release then omastation_release() end";
+
 /// Finds the module's blocks table and its `assign` (which saves the state file the bar reads);
 /// returns quietly without Omarchy, and fails when the module keeps them some other way.
 const prelude = "eval local M = o and o.workspaces " ++
@@ -153,6 +176,13 @@ pub fn formatCommand(arena: std.mem.Allocator, swaps: []const Swap, dir: Directi
     };
     try out.appendSlice(arena, "assign(connected())");
     return out.toOwnedSlice(arena);
+}
+
+test "hold and release are one line each" {
+    try std.testing.expect(std.mem.indexOfScalar(u8, hold_command, '\n') == null);
+    try std.testing.expect(std.mem.startsWith(u8, hold_command, "eval "));
+    try std.testing.expect(std.mem.indexOf(u8, hold_command, "M.reconcile = function(added, gone)") != null);
+    try std.testing.expectEqualStrings("eval if omastation_release then omastation_release() end", release_command);
 }
 
 test "the state file is read as the module reads it" {
