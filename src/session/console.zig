@@ -163,6 +163,31 @@ pub fn workspaceTargets(monitors: []const hypr.MonitorState, plan: *const multim
     for (phys[0..np], 0..) |p, k| out[p.i] = if (k < n) @intCast(outs[k].i) else 0;
 }
 
+/// The desk monitor (index into `monitors`) each output stands in for: the first physical
+/// monitor in reading order whose workspaces `workspaceTargets` gives it; null for none.
+pub fn standIns(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, plan: *const multimon.SessionPlan) ![]?usize {
+    if (plan.count == 0 or plan.count > multimon.max_monitors) return error.InvalidPlan;
+    const targets = try arena.alloc(?u8, monitors.len);
+    workspaceTargets(monitors, plan, targets);
+    const order = try arena.alloc(usize, monitors.len);
+    for (order, 0..) |*o, i| o.* = i;
+    const less = struct {
+        fn f(ms: []const hypr.MonitorState, a: usize, b: usize) bool {
+            const ma = ms[a];
+            const mb = ms[b];
+            return ma.x < mb.x or (ma.x == mb.x and (ma.y < mb.y or (ma.y == mb.y and a < b)));
+        }
+    }.f;
+    std.mem.sort(usize, order, monitors, less);
+    const out = try arena.alloc(?usize, plan.count);
+    @memset(out, null);
+    for (order) |i| {
+        const t = targets[i] orelse continue;
+        if (out[t] == null) out[t] = i;
+    }
+    return out;
+}
+
 /// One output is exactly planEnter; with several, each output shows its workspace, the focused last.
 pub fn planEnterOutputs(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, workspaces: []const hypr.WorkspaceState, plan: *const multimon.SessionPlan) ![]Step {
     if (plan.count == 0 or plan.count > multimon.max_monitors) return error.InvalidPlan;
@@ -675,6 +700,35 @@ test "enter with several outputs: the desk's empty workspace moves to its output
     try std.testing.expect(indexOf(steps, "\"5\"") == null);
     try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ workspace = \"1\", on_current_monitor = true }))", steps[steps.len - 1].cmd);
     try std.testing.expectEqualStrings("eval hl.dispatch(hl.dsp.focus({ monitor = \"RDP-1\" }))", steps[steps.len - 2].cmd);
+}
+
+test "stand-ins: each output's first desk monitor in reading order, the same as its workspaces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mons = snapshotFixture(); // eDP-1 at 0, DP-1 at 1440, HDMI-A-1 off
+    var l1: multimon.Layout = .{ .count = 1 };
+    l1.monitors[0] = .{ .left = 0, .top = 0, .width = 1600, .height = 900, .primary = true };
+    const one = try standIns(a, &mons, &(try multimon.planSession(&l1, .{ .base_x = rdpBaseX(&mons) })));
+    try std.testing.expectEqualSlices(?usize, &.{0}, one);
+    var l2: multimon.Layout = .{ .count = 2 };
+    l2.monitors[0] = .{ .left = 0, .top = 0, .width = 1600, .height = 900, .primary = true };
+    l2.monitors[1] = .{ .left = 1600, .top = 0, .width = 1280, .height = 1024 };
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 1 }, try standIns(a, &mons, &(try multimon.planSession(&l2, .{ .base_x = rdpBaseX(&mons) }))));
+    // The primary on the right: RDP-1 shows the right desk monitor's workspaces.
+    l2.monitors[0] = .{ .left = 1600, .top = 0, .width = 1600, .height = 900, .primary = true };
+    l2.monitors[1] = .{ .left = 0, .top = 0, .width = 1280, .height = 1024 };
+    const swapped = try multimon.planSession(&l2, .{ .base_x = rdpBaseX(&mons) });
+    try std.testing.expectEqualSlices(?usize, &.{ 1, 0 }, try standIns(a, &mons, &swapped));
+    var targets: [3]?u8 = undefined;
+    workspaceTargets(&mons, &swapped, &targets);
+    try std.testing.expectEqualSlices(?u8, &.{ 1, 0, null }, &targets);
+    // More outputs than desk monitors: the third stands in for none.
+    var l3: multimon.Layout = .{ .count = 3 };
+    l3.monitors[0] = .{ .left = 0, .top = 0, .width = 1600, .height = 900, .primary = true };
+    l3.monitors[1] = .{ .left = 1600, .top = 0, .width = 1280, .height = 1024 };
+    l3.monitors[2] = .{ .left = 2880, .top = 0, .width = 1280, .height = 1024 };
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 1, null }, try standIns(a, &mons, &(try multimon.planSession(&l3, .{ .base_x = rdpBaseX(&mons) }))));
 }
 
 test "restore: exact modes with disabled=false, workspaces back (active last), RDP output removed last" {

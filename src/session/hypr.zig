@@ -192,6 +192,8 @@ pub const MonitorState = struct {
     special_workspace_id: i64 = 0,
     /// Layer-shell exclusive zones (bars, docks) in logical pixels: left, top, right, bottom.
     reserved: [4]i32 = @splat(0),
+    /// Make, model and serial ("" for headless outputs).
+    description: []const u8 = "",
 };
 
 /// Must be a JSON number: std.json also parses strings with parseFloat, which can panic.
@@ -232,6 +234,7 @@ const JsonMonitor = struct {
     focused: bool = false,
     dpmsStatus: bool = true,
     reserved: [4]JsonNum(i32) = @splat(.{ .v = 0 }),
+    description: JsonStr = .{},
 };
 
 /// Replaces invalid UTF-8 with '?': Hyprland's JSON can carry raw bytes (Latin-1 X11 titles).
@@ -279,6 +282,7 @@ pub fn parseMonitors(arena: std.mem.Allocator, json_in: []const u8) Error![]Moni
         .special_workspace = m.specialWorkspace.name.s,
         .special_workspace_id = m.specialWorkspace.id.v,
         .reserved = .{ m.reserved[0].v, m.reserved[1].v, m.reserved[2].v, m.reserved[3].v },
+        .description = m.description.s,
     };
     return out;
 }

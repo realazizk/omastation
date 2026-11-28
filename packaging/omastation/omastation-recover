@@ -115,9 +115,23 @@ if [ -n "${HOME:-}" ] && [ -d "$links" ]; then
 	rmdir "$links" 2>/dev/null
 fi
 
+# Omarchy's per-monitor workspace blocks back as they were before the session, before the desk's
+# monitors light: one line, "eval LUA" (src/session/wsblocks.zig). Giving them back twice is harmless.
+give_blocks() {
+	f=$state/omarchy-blocks
+	if [ -s "$f" ]; then
+		IFS= read -r step <"$f" || step=
+		case $step in
+		'eval '*) hyprctl eval "${step#eval }" >/dev/null 2>&1 ;;
+		esac
+	fi
+	rm -f "$f"
+}
+
 outputs=$(hyprctl -j monitors all 2>/dev/null | jq -r '.[] | select(.name | startswith("RDP-")) | .name') || exit 0
 plan=$state/console-restore
 if [ -z "$outputs" ]; then
+	give_blocks
 	rm -f "$plan"
 	exit 0
 fi
@@ -130,6 +144,7 @@ while [ $i -lt 50 ]; do
 	sleep 0.1
 	i=$((i + 1))
 done
+give_blocks
 if [ -s "$plan" ]; then
 	# One IPC command per line; "wait NAME" waits until that monitor is enabled.
 	while IFS= read -r step; do

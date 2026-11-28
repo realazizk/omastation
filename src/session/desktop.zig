@@ -23,6 +23,7 @@ const fastpath = @import("../proto/fastpath.zig");
 const cursor_mod = @import("cursor.zig");
 const gpucap = @import("../gpu/capture.zig");
 const window_fit = @import("window_fit.zig");
+const wsblocks = @import("wsblocks.zig");
 
 const log = std.log.scoped(.desktop);
 
@@ -63,6 +64,11 @@ pub const Options = struct {
     binds_state_path: ?[:0]const u8 = null,
     /// Console restore plan while remote, for omastation-recover after a crash; null: none.
     console_state_path: ?[:0]const u8 = null,
+    /// Omarchy's per-monitor workspace blocks (wsblocks.zig); null: left alone.
+    omarchy_blocks_path: ?[:0]const u8 = null,
+    /// The command giving those blocks back, while taken: for omastation-recover after a crash,
+    /// and for the next session if this one never gave them back.
+    blocks_state_path: ?[:0]const u8 = null,
     /// Validated. Null or one monitor: a single RDP-1 of width x height at scale_percent.
     layout: ?multimon.Layout = null,
 };
@@ -128,6 +134,8 @@ pub const Desktop = struct {
 
     monitors: []const hypr.MonitorState = &.{},
     workspaces: []const hypr.WorkspaceState = &.{},
+    /// Omarchy's workspace blocks the RDP outputs took from the desk's monitors, to give back.
+    blocks: []const wsblocks.Swap = &.{},
     /// Remote mode: the physical monitors are off.
     entered: bool = false,
     /// enter() completed: from then on the remote side may see the desktop and type into it.
@@ -374,6 +382,9 @@ pub const Desktop = struct {
                 .scale = d.fit.scale(),
             });
         };
+        // Before the RDP outputs exist: Omarchy places workspaces as each one comes.
+        d.giveBackStale();
+        d.takeBlocks();
         for (steps) |st| {
             d.hyprCommand(st.cmd) catch |err| {
                 if (st.critical) {
@@ -746,10 +757,86 @@ pub const Desktop = struct {
     }
 
     fn restoreSteps(d: *const Desktop, a: std.mem.Allocator) ![]console.Step {
-        return if (d.multi())
-            console.planRestoreOutputs(a, d.monitors, d.workspaces, console.rdpOutputNames(a, &d.plan) catch &.{console.rdp_output_name})
+        const steps = if (d.multi())
+            try console.planRestoreOutputs(a, d.monitors, d.workspaces, console.rdpOutputNames(a, &d.plan) catch &.{console.rdp_output_name})
         else
-            console.planRestore(a, d.monitors, d.workspaces);
+            try console.planRestore(a, d.monitors, d.workspaces);
+        if (d.blocks.len == 0) return steps;
+        // Before the desk lights: Omarchy takes each monitor back to its own block as it comes.
+        const all = try a.alloc(console.Step, steps.len + 1);
+        all[0] = .{ .cmd = try wsblocks.formatCommand(a, d.blocks, .give), .critical = false };
+        @memcpy(all[1..], steps);
+        return all;
+    }
+
+    /// Omarchy's per-monitor workspaces (wsblocks.zig): each RDP output takes the block of the desk
+    /// monitor it stands in for, so the desk's workspaces keep their numbers in the session.
+    fn takeBlocks(d: *Desktop) void {
+        d.blocks = &.{};
+        const path = d.opts.omarchy_blocks_path orelse return;
+        const a = d.arena.allocator();
+        // Missing: no Omarchy, or one without per-monitor workspaces.
+        const text = readSmallFile(a, path, 64 * 1024) orelse return;
+        const rows = wsblocks.parse(a, text) catch return;
+        const stand = console.standIns(a, d.monitors, &d.plan) catch return;
+        var pairs: std.ArrayList(wsblocks.Pair) = .empty;
+        for (stand, 0..) |maybe, o| {
+            const i = maybe orelse continue;
+            pairs.append(a, .{ .rdp = d.plan.outputs[o].name(), .desk = d.monitors[i].name }) catch return;
+        }
+        const swaps = wsblocks.plan(a, rows, d.monitors, pairs.items) catch return;
+        if (swaps.len == 0) return;
+        const take = wsblocks.formatCommand(a, swaps, .take) catch return;
+        // Recorded first, so a crash right after the take still gives them back.
+        d.writeBlocksFile(wsblocks.formatCommand(a, swaps, .give) catch return);
+        d.hyprCommand(take) catch |err| {
+            log.warn("Omarchy's workspace blocks are left as they are ({t}): the desk's workspaces may show under other numbers in the session", .{err});
+            d.removeBlocksFile();
+            return;
+        };
+        d.blocks = swaps;
+        for (swaps) |sw| log.info("{s} shows the workspaces of {s} under their own numbers (Omarchy's block {?d})", .{ sw.rdp, sw.take[1].identity, sw.take[0].block });
+    }
+
+    /// Blocks a session left taken (omastation stopped before it gave them back) go back first.
+    fn giveBackStale(d: *Desktop) void {
+        const path = d.opts.blocks_state_path orelse return;
+        var arena = std.heap.ArenaAllocator.init(d.gpa);
+        defer arena.deinit();
+        const text = readSmallFile(arena.allocator(), path, 64 * 1024) orelse return;
+        const cmd = std.mem.trimEnd(u8, text, "\n");
+        if (std.mem.startsWith(u8, cmd, "eval ") and std.mem.indexOfScalar(u8, cmd, '\n') == null) {
+            log.info("giving Omarchy's workspace blocks back from a session that did not", .{});
+            d.ipc.command(d.gpa, cmd) catch |err| log.warn("giving Omarchy's workspace blocks back failed: {t}", .{err});
+        }
+        d.removeBlocksFile();
+    }
+
+    /// Outputs a relayout removes give their blocks back first: their desk monitors' workspaces then
+    /// wait on RDP-1 as Omarchy keeps those of an unplugged monitor, for that monitor to come back.
+    fn giveBackVanishing(d: *Desktop, plan: *const multimon.SessionPlan) void {
+        var arena = std.heap.ArenaAllocator.init(d.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var gone: std.ArrayList(wsblocks.Swap) = .empty;
+        for (d.blocks) |sw| {
+            const kept = for (plan.outputs[0..plan.count]) |*o| {
+                if (std.mem.eql(u8, o.name(), sw.rdp)) break true;
+            } else false;
+            if (!kept) gone.append(a, sw) catch return;
+        }
+        if (gone.items.len == 0) return;
+        const cmd = wsblocks.formatCommand(a, gone.items, .give) catch return;
+        d.hyprCommand(cmd) catch |err| log.warn("giving Omarchy's workspace blocks back failed: {t}", .{err});
+    }
+
+    fn writeBlocksFile(d: *const Desktop, give: []const u8) void {
+        const path = d.opts.blocks_state_path orelse return;
+        writeFileAtomic(d.gpa, path, &.{ give, "\n" }) catch log.warn("cannot write {s}", .{path});
+    }
+
+    fn removeBlocksFile(d: *const Desktop) void {
+        if (d.opts.blocks_state_path) |path| _ = c.unlink(path.ptr);
     }
 
     fn restoreConsole(d: *Desktop) void {
@@ -761,6 +848,8 @@ pub const Desktop = struct {
         };
         for (steps) |st| d.runStep(st);
         if (d.opts.console_state_path) |path| _ = c.unlink(path.ptr);
+        d.blocks = &.{};
+        d.removeBlocksFile();
         log.info("console restored ({d} monitor(s))", .{countPhysicalOn(d.monitors)});
     }
 
@@ -1994,6 +2083,7 @@ pub const Desktop = struct {
         } else &.{};
         const old_count = d.plan.count;
         d.dropOutputsFrom(plan.count);
+        if (d.entered) d.giveBackVanishing(&plan);
         for (steps) |st| {
             if (st.critical) {
                 d.hyprCommand(st.cmd) catch |err| {
@@ -2713,6 +2803,43 @@ fn countPhysicalOn(ms: []const hypr.MonitorState) usize {
         if (!m.disabled and !hypr.isRdpOutput(m.name) and !hypr.isFallback(m.name)) n += 1;
     }
     return n;
+}
+
+/// Null if missing, unreadable or over `max` bytes.
+fn readSmallFile(a: std.mem.Allocator, path: [:0]const u8, max: usize) ?[]u8 {
+    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    const buf = a.alloc(u8, max + 1) catch return null;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = c.read(fd, buf[n..].ptr, buf.len - n);
+        if (r < 0) {
+            if (c.__errno_location().* == c.EINTR) continue;
+            return null;
+        }
+        if (r == 0) break;
+        n += @intCast(r);
+    }
+    if (n > max) return null;
+    return buf[0..n];
+}
+
+/// Written beside `path`, then renamed over it.
+fn writeFileAtomic(gpa: std.mem.Allocator, path: [:0]const u8, parts: []const []const u8) !void {
+    const tmp = try std.mem.concatWithSentinel(gpa, u8, &.{ path, ".new" }, 0);
+    defer gpa.free(tmp);
+    const fd = c.open(tmp.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+    if (fd < 0) return error.WriteFailed;
+    var ok = true;
+    for (parts) |p| {
+        if (c.write(fd, p.ptr, p.len) != @as(isize, @intCast(p.len))) ok = false;
+    }
+    _ = c.close(fd);
+    if (!ok or c.rename(tmp.ptr, path.ptr) != 0) {
+        _ = c.unlink(tmp.ptr);
+        return error.WriteFailed;
+    }
 }
 
 fn nowMs() i64 {

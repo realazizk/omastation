@@ -321,6 +321,19 @@ pub fn main(init: std.process.Init) !void {
             try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/console-restore" }, 0)
         else
             null;
+        // Omarchy's per-monitor workspace blocks, as its paths.lua finds them, and the command
+        // that gives them back while the RDP outputs have them.
+        const state_home: ?[]const u8 = if (init.environ_map.get("XDG_STATE_HOME")) |x| (if (x.len > 0) x else null) else null;
+        const omarchy_blocks: ?[:0]const u8 = if (state_home) |x|
+            try std.mem.concatWithSentinel(arena, u8, &.{ x, omastation.session.wsblocks.state_file }, 0)
+        else if (init.environ_map.get("HOME")) |home|
+            try std.mem.concatWithSentinel(arena, u8, &.{ home, "/.local/state", omastation.session.wsblocks.state_file }, 0)
+        else
+            null;
+        const blocks_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
+            try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/omarchy-blocks" }, 0)
+        else
+            null;
         // Loaded as a content-named copy in the runtime directory, so an upgraded plugin is new
         // code in a running Hyprland; omastation-recover unloads it when the service stops.
         if (o.hyprland_plugin) |p| {
@@ -343,6 +356,8 @@ pub fn main(init: std.process.Init) !void {
             .alt_drag = o.alt_drag,
             .binds_state_path = binds_state,
             .console_state_path = console_state,
+            .omarchy_blocks_path = omarchy_blocks,
+            .blocks_state_path = blocks_state,
             .capture_backend = o.capture_backend,
             .cursor = o.cursor,
             .gpu_capture = o.gpu_capture,
