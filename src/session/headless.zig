@@ -1,0 +1,133 @@
+//! A machine without a monitor (a mini PC on a shelf) that signs in by itself at boot would sit
+//! unlocked until the first remote session ended: open to whoever plugs in a screen and a
+//! keyboard. So when omastation starts with no physical monitor lit it locks the session, and
+//! listens once the lock screen says it holds; the first client unlocks it with its NLA
+//! credentials, as after any disconnect. A desk with a monitor lit is left as it is.
+
+const std = @import("std");
+const c = @import("c");
+const hypr = @import("hypr.zig");
+const probe = @import("probe.zig");
+
+const log = std.log.scoped(.headless);
+
+/// No physical monitor lit: Hyprland's FALLBACK and the RDP outputs are not physical.
+pub fn isHeadless(monitors: []const hypr.MonitorState) bool {
+    for (monitors) |m| {
+        if (m.disabled or hypr.isRdpOutput(m.name) or hypr.isFallback(m.name)) continue;
+        return false;
+    }
+    return true;
+}
+
+pub const Options = struct {
+    lock_command: []const u8,
+    /// Prints the lock screen's status as JSON (desktop.default_locker_status_command).
+    status_command: [:0]const u8,
+    /// The shell may still be starting at boot: the lock is asked for again this often...
+    retry_ms: i64 = 3000,
+    /// ...and given up on after this long.
+    give_up_ms: i64 = 20_000,
+};
+
+pub const Outcome = enum { not_headless, locked, gave_up, unknown };
+
+const Status = struct {
+    secure: bool = false,
+    locked: bool = false,
+    requested: bool = false,
+    pending: bool = false,
+};
+
+/// What the lock screen says; null if it did not answer (not running yet, or another locker).
+pub fn parseStatus(gpa: std.mem.Allocator, out: []const u8) ?Status {
+    const start = std.mem.indexOfScalar(u8, out, '{') orelse return null;
+    const end = std.mem.lastIndexOfScalar(u8, out, '}') orelse return null;
+    if (end < start) return null;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    return std.json.parseFromSliceLeaky(Status, arena.allocator(), out[start .. end + 1], .{ .ignore_unknown_fields = true }) catch null;
+}
+
+/// Blocks at most `give_up_ms`; call before listening.
+pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Outcome {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const monitors = hypr.monitors(ipc, arena.allocator()) catch |err| {
+        log.warn("the monitors cannot be listed ({t}): the session is not locked at start", .{err});
+        return .unknown;
+    };
+    if (!isHeadless(monitors)) return .not_headless;
+    const start = nowMs();
+    var next_request: i64 = start;
+    var answered = false;
+    while (nowMs() - start < o.give_up_ms) {
+        const status = queryStatus(gpa, o.status_command);
+        if (status) |s| {
+            answered = true;
+            if (s.secure) {
+                log.info("no monitor at the desk: the session is locked until a client signs in", .{});
+                return .locked;
+            }
+        }
+        // A lock under way is waited for, not asked for again.
+        const under_way = if (status) |s| s.requested or s.pending or s.locked else false;
+        if (!under_way and nowMs() >= next_request) {
+            var buf: [1100]u8 = undefined;
+            if (hypr.formatExec(&buf, o.lock_command)) |cmd| {
+                ipc.command(gpa, cmd) catch |err| log.debug("lock request failed: {t}", .{err});
+            } else |_| {}
+            next_request = nowMs() + o.retry_ms;
+        }
+        sleepMs(250);
+    }
+    if (answered) {
+        log.warn("no monitor at the desk, and the session did not lock within {d} s: it stays open until a client signs in and leaves", .{@divTrunc(o.give_up_ms, 1000)});
+    } else {
+        log.warn("no monitor at the desk, and the lock screen never answered `{s}`: the session may stay open until a client signs in and leaves", .{o.status_command});
+    }
+    return .gave_up;
+}
+
+fn queryStatus(gpa: std.mem.Allocator, cmd: [:0]const u8) ?Status {
+    var p = probe.Probe.start(cmd.ptr, nowMs()) catch return null;
+    while (true) {
+        switch (p.poll(nowMs(), 2000)) {
+            .pending => sleepMs(20),
+            .timed_out => return null,
+            .done => |d| return if (d.code == 0) parseStatus(gpa, d.output) else null,
+        }
+    }
+}
+
+fn nowMs() i64 {
+    var ts: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+    return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
+}
+
+fn sleepMs(ms: u32) void {
+    var ts: c.struct_timespec = .{ .tv_sec = @intCast(ms / 1000), .tv_nsec = @intCast(@as(u64, ms % 1000) * 1_000_000) };
+    while (c.nanosleep(&ts, &ts) != 0) {}
+}
+
+fn testMonitor(name: []const u8, disabled: bool) hypr.MonitorState {
+    return .{ .name = name, .width = 1920, .height = 1080, .refresh = 60, .x = 0, .y = 0, .scale = 1, .transform = 0, .disabled = disabled, .workspace = "1" };
+}
+
+test "headless: no physical monitor lit" {
+    try std.testing.expect(isHeadless(&.{}));
+    try std.testing.expect(isHeadless(&.{testMonitor("FALLBACK", false)}));
+    // A session's outputs left behind are no desk.
+    try std.testing.expect(isHeadless(&.{ testMonitor("RDP-1", false), testMonitor("DP-1", true) }));
+    try std.testing.expect(!isHeadless(&.{ testMonitor("FALLBACK", false), testMonitor("HDMI-A-1", false) }));
+    try std.testing.expect(!isHeadless(&.{testMonitor("eDP-1", false)}));
+}
+
+test "the lock screen's status" {
+    const gpa = std.testing.allocator;
+    const s = parseStatus(gpa, "{\"locked\":true,\"requested\":true,\"pending\":false,\"sessionLocked\":true,\"secure\":true,\"realScreens\":1}").?;
+    try std.testing.expect(s.secure and s.locked and s.requested and !s.pending);
+    try std.testing.expect(!parseStatus(gpa, "{\"locked\":false}").?.secure);
+    try std.testing.expectEqual(@as(?Status, null), parseStatus(gpa, "omarchy-shell is not running"));
+}
