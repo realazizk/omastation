@@ -34,6 +34,18 @@ pkgver() {
   sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon | tr - _
 }
 
+# Zig builds for the build machine's exact CPU by default, so a package built on one machine
+# died with SIGILL on another (an Intel desk's GFNI on a Ryzen mini PC). Build for the x86-64
+# level glibc's loader says this machine has instead, at most v3 (AVX2): a package built on an
+# AVX-512 machine still runs on any v3 one.
+_cpu_level() {
+  case $(/usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null) in
+    *"x86-64-v3 (supported"*) echo x86_64_v3 ;;
+    *"x86-64-v2 (supported"*) echo x86_64_v2 ;;
+    *) echo x86_64 ;;
+  esac
+}
+
 build() {
   cd omastation
   # Zig 0.17 (Arch's zig is older): installed by mise into the build directory.
@@ -41,7 +53,7 @@ build() {
   (cd / && mise install -q zig@0.17.0)
   local zig
   zig=$(cd / && mise where zig@0.17.0)/zig
-  ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-global-cache" "$zig" build -Doptimize=ReleaseSafe
+  ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-global-cache" "$zig" build -Doptimize=ReleaseSafe -Dcpu="$(_cpu_level)"
   sh plugin/build.sh plugin "$srcdir/omastation-plugin.so"
 }
 
