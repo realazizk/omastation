@@ -16,6 +16,7 @@ pub const textbinds = @import("textbinds.zig");
 pub const keyrepeat = @import("keyrepeat.zig");
 pub const probe = @import("probe.zig");
 pub const multimon = @import("multimon.zig");
+pub const wsblocks = @import("wsblocks.zig");
 pub const clipboard = @import("clipboard.zig");
 pub const clipfs = @import("clipfs.zig");
 pub const toplevels = @import("toplevels.zig");

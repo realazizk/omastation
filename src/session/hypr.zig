@@ -192,6 +192,8 @@ pub const MonitorState = struct {
     special_workspace_id: i64 = 0,
     /// Layer-shell exclusive zones (bars, docks) in logical pixels: left, top, right, bottom.
     reserved: [4]i32 = @splat(0),
+    /// Make, model and serial ("" for headless outputs).
+    description: []const u8 = "",
 };
 
 /// Must be a JSON number: std.json also parses strings with parseFloat, which can panic.
@@ -232,6 +234,7 @@ const JsonMonitor = struct {
     focused: bool = false,
     dpmsStatus: bool = true,
     reserved: [4]JsonNum(i32) = @splat(.{ .v = 0 }),
+    description: JsonStr = .{},
 };
 
 /// Replaces invalid UTF-8 with '?': Hyprland's JSON can carry raw bytes (Latin-1 X11 titles).
@@ -279,6 +282,7 @@ pub fn parseMonitors(arena: std.mem.Allocator, json_in: []const u8) Error![]Moni
         .special_workspace = m.specialWorkspace.name.s,
         .special_workspace_id = m.specialWorkspace.id.v,
         .reserved = .{ m.reserved[0].v, m.reserved[1].v, m.reserved[2].v, m.reserved[3].v },
+        .description = m.description.s,
     };
     return out;
 }
@@ -888,9 +892,33 @@ pub fn formatWorkspaceMove(buf: []u8, w: WorkspaceState, monitor: []const u8) er
     });
 }
 
+/// `formatWorkspaceMove` for a workspace that may be gone by now (all its windows closed, or
+/// Omarchy renumbered it): nothing then, rather than Hyprland's "Workspace not found".
+pub fn formatWorkspaceMoveIfThere(buf: []u8, w: WorkspaceState, monitor: []const u8) error{NoSpaceLeft}![]const u8 {
+    var sel_buf: [256]u8 = undefined;
+    var ws_q: [600]u8 = undefined;
+    var mon_q: [300]u8 = undefined;
+    const sel = try luaString(&ws_q, try workspaceSelector(&sel_buf, w));
+    return std.fmt.bufPrint(buf, "eval if hl.get_workspace({s}) then hl.dispatch(hl.dsp.workspace.move({{ workspace = {s}, monitor = {s} }})) end", .{
+        sel, sel, try luaString(&mon_q, monitor),
+    });
+}
+
 pub fn formatFocusMonitor(buf: []u8, monitor: []const u8) error{NoSpaceLeft}![]const u8 {
     var q: [300]u8 = undefined;
     return std.fmt.bufPrint(buf, "eval hl.dispatch(hl.dsp.focus({{ monitor = {s} }}))", .{try luaString(&q, monitor)});
+}
+
+/// `monitor` focused and showing `w` (recreated if it went), in one command: between two, focus
+/// can move (the pointer under follow_mouse, Omarchy refocusing a window as it reconciles) and
+/// `w` is then shown "here" on another monitor, which swaps the two monitors' workspaces when `w`
+/// is visible on that one. A failed focus of the monitor is not reported; the workspace's is.
+pub fn formatFocusWorkspaceOn(buf: []u8, monitor: []const u8, w: WorkspaceState) error{NoSpaceLeft}![]const u8 {
+    var sel_buf: [256]u8 = undefined;
+    var q: [600]u8 = undefined;
+    var mq: [300]u8 = undefined;
+    const sel = try workspaceSelector(&sel_buf, w);
+    return std.fmt.bufPrint(buf, "eval pcall(hl.dispatch, hl.dsp.focus({{ monitor = {s} }})) hl.dispatch(hl.dsp.focus({{ workspace = {s}, on_current_monitor = true }}))", .{ try luaString(&mq, monitor), try luaString(&q, sel) });
 }
 
 /// Recreates `w` if it was destroyed (Hyprland drops empty workspaces that are not shown).
@@ -991,6 +1019,10 @@ test "workspace moves and exec are valid, quoted Lua" {
     try std.testing.expectEqualStrings(
         "eval hl.dispatch(hl.dsp.workspace.move({ workspace = \"name:a\\\"b\", monitor = \"DP-1\" }))",
         try formatWorkspaceMove(&buf, .{ .id = -1337, .name = "a\"b", .monitor = "RDP-1" }, "DP-1"),
+    );
+    try std.testing.expectEqualStrings(
+        "eval if hl.get_workspace(\"3\") then hl.dispatch(hl.dsp.workspace.move({ workspace = \"3\", monitor = \"DP-1\" })) end",
+        try formatWorkspaceMoveIfThere(&buf, .{ .id = 3, .name = "3", .monitor = "RDP-1" }, "DP-1"),
     );
     try std.testing.expectEqualStrings("eval hl.exec_cmd(\"omarchy-system-lock\")", try formatExec(&buf, "omarchy-system-lock"));
     var q: [32]u8 = undefined;

@@ -70,6 +70,8 @@ pub const DesktopConfig = struct {
     alt_drag: altdrag.Mode = .auto,
     binds_state_path: ?[:0]const u8 = null,
     console_state_path: ?[:0]const u8 = null,
+    omarchy_blocks_path: ?[:0]const u8 = null,
+    blocks_state_path: ?[:0]const u8 = null,
     capture_backend: wl_capture.Backend = .ext,
     cursor: desktop_mod.CursorMode = .auto,
     /// Capture into dmabufs, changes found on the GPU (src/gpu/capture.zig).
@@ -877,6 +879,8 @@ pub const Conn = struct {
             .require_fence = cfg.require_fence,
             .binds_state_path = cfg.binds_state_path,
             .console_state_path = cfg.console_state_path,
+            .omarchy_blocks_path = cfg.omarchy_blocks_path,
+            .blocks_state_path = cfg.blocks_state_path,
             .capture_backend = cfg.capture_backend,
             .cursor = cfg.cursor,
             .gpu_capture = cfg.gpu_capture,
