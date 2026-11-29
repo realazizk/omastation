@@ -23,6 +23,14 @@
 //! FALLBACK's floating windows back where they were. A config reload meanwhile (Hyprland reloads
 //! as a plugin is loaded, so at each start of omastation) has Omarchy take that workspace into
 //! FALLBACK's block: omastation gives the number back (`unmerge_command`).
+//!
+//! A box set up at a desk and then unplugged (a mini PC put on the shelf without a reboot) has
+//! the desk monitor's workspaces on no monitor, with that monitor's block. Hyprland brings them
+//! onto the first output that comes, and Omarchy renumbered them into RDP-1's block (11 12 13
+//! came as 2 3 4). So with no desk monitor lit, RDP-1 stands
+//! in for the unplugged monitor as it does for a lit one (wsblocks.absentDesks): it takes that
+//! monitor's block for the session, and the monitor finds its workspaces under their numbers
+//! when it is plugged in again.
 
 const std = @import("std");
 const c = @import("c");
@@ -209,22 +217,23 @@ pub fn withFallbackShow(arena: std.mem.Allocator, steps: []const console.Step) !
 /// `...-merged` state file) and gives the number back once that monitor returns, but by then
 /// RDP-1 has started on a workspace of its own and the number can be taken (the windows came back
 /// on 2, not 3). So while nobody is connected (omastation's start with no desk, and before a
-/// session makes RDP-1), every workspace Omarchy took from RDP-1 gets its number back and the
-/// record goes. Omarchy's tables are locals of its module, reached through its reconcile function
-/// (ours wraps it: see wsblocks.hold_command).
+/// session makes RDP-1), every workspace Omarchy took from RDP-1, or into FALLBACK's block from
+/// any monitor (one unplugged from the desk), gets its number back and the record goes. Omarchy's
+/// tables are locals of its module, reached through its reconcile function (ours wraps it: see
+/// wsblocks.hold_command) and, for its blocks, through `o.workspaces.workspace_id`.
 pub const unmerge_command = "eval local M = o and o.workspaces " ++
     "local R = omastation_reconcile or (type(M) == \"table\" and M.reconcile) " ++
     "if type(R) ~= \"function\" then return end " ++
-    "local merged, save_merged " ++
-    "for i = 1, 255 do " ++
-    "local n, v = debug.getupvalue(R, i) " ++
-    "if not n then break end " ++
-    "if n == \"merged\" then merged = v elseif n == \"save_merged\" then save_merged = v end " ++
-    "end " ++
+    "local function up(f, name) if type(f) ~= \"function\" then return nil end " ++
+    "for i = 1, 255 do local n, v = debug.getupvalue(f, i) if n == nil then return nil end if n == name then return v end end end " ++
+    "local merged, save_merged = up(R, \"merged\"), up(R, \"save_merged\") " ++
     "if type(merged) ~= \"table\" then return end " ++
+    "local blocks = type(M) == \"table\" and up(up(M.workspace_id, \"assign\"), \"blocks\") " ++
+    "local fb = type(blocks) == \"table\" and blocks.FALLBACK " ++
     "local back = {} " ++
     "for id, origin in pairs(merged) do " ++
-    "if type(id) == \"number\" and type(origin) == \"table\" and origin.identity == \"RDP-1\" and type(origin.id) == \"number\" then back[#back + 1] = { id = id, to = origin.id } end " ++
+    "if type(id) == \"number\" and type(origin) == \"table\" and type(origin.id) == \"number\" " ++
+    "and (origin.identity == \"RDP-1\" or (type(fb) == \"number\" and (id - 1) // 10 == fb)) then back[#back + 1] = { id = id, to = origin.id } end " ++
     "end " ++
     "table.sort(back, function(a, b) return a.to < b.to end) " ++
     "local n = 0 " ++
