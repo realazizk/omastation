@@ -22,6 +22,7 @@ const translate = @import("../input/translate.zig");
 const fastpath = @import("../proto/fastpath.zig");
 const cursor_mod = @import("cursor.zig");
 const gpucap = @import("../gpu/capture.zig");
+const window_fit = @import("window_fit.zig");
 
 const log = std.log.scoped(.desktop);
 
@@ -121,6 +122,9 @@ pub const Desktop = struct {
     scale_watch: bool = false,
     /// Own RDP output rules not yet reported back by the watch, by output.
     own_rules: [multimon.max_monitors]RuleQueue = @splat(.{}),
+    /// Floating windows to fit after a display change, and the ones fitted, to grow back.
+    fit_windows: window_fit.Schedule = .{},
+    fitted: window_fit.Memory = .{},
 
     monitors: []const hypr.MonitorState = &.{},
     workspaces: []const hypr.WorkspaceState = &.{},
@@ -396,6 +400,9 @@ pub const Desktop = struct {
 
         try d.connectWayland();
         d.live = true;
+        // The desk's floats land on an output of another size.
+        d.fitted.clear();
+        d.fit_windows.request(nowMs());
     }
 
     fn connectWayland(d: *Desktop) Error!void {
@@ -584,6 +591,8 @@ pub const Desktop = struct {
         d.events_fd = -1;
         if (d.entered) d.removeScaleWatch();
         d.user_scale = @splat(null);
+        d.fit_windows.cancel();
+        d.fitted.clear();
         if (d.entered and (d.desk_owns or !d.live)) {
             if (!d.live) log.warn("remote mode abandoned before the client saw anything: physical monitors back on, no lock needed", .{});
             d.restoreConsole();
@@ -848,6 +857,7 @@ pub const Desktop = struct {
         else
             console.planResize(arena.allocator(), d.monitors, .{ .width = d.fit.width, .height = d.fit.height, .scale = d.fit.scale() })) catch return;
         for (steps) |st| d.hyprCommand(st.cmd) catch |err| log.err("`{s}` failed: {t}", .{ st.cmd, err });
+        d.fit_windows.request(nowMs());
         // The reload dropped the devices' output bindings too.
         if (d.touch_devs != 0) d.bindDevices();
     }
@@ -1033,6 +1043,7 @@ pub const Desktop = struct {
     const contested_check_ms = 200;
 
     pub fn tick(d: *Desktop) Tick {
+        d.fitWindows();
         d.refenceIfLost();
         d.keepAwake();
         d.pumpLock(nowMs());
@@ -1074,6 +1085,25 @@ pub const Desktop = struct {
             if (d.touch_mode == .devices) d.reopenTouch();
         }
         return .none;
+    }
+
+    /// Floating windows that a display change left off the RDP outputs or too big for them.
+    fn fitWindows(d: *Desktop) void {
+        if (!d.entered or d.desk_owns) return d.fit_windows.cancel();
+        // During a desk look its monitors are lit: the windows are fitted when the look ends.
+        if (d.contested_until_ms != null) return;
+        const now = nowMs();
+        const pass = d.fit_windows.due(now) orelse return;
+        window_fit.run(&d.ipc, d.gpa, &d.plan, &d.fitted, pass) catch |err| {
+            if (err == error.NotSettled) {
+                if (!d.fit_windows.notSettled(now)) log.warn("the RDP outputs never reached their planned mode: floating windows are left as they are", .{});
+            } else {
+                log.warn("fitting floating windows failed: {t}", .{err});
+                d.fit_windows.cancel();
+            }
+            return;
+        };
+        d.fit_windows.ran(now);
     }
 
     /// Lockers blank every output and Hyprland renders nothing on a blanked one, so RDP outputs are re-enabled.
@@ -1932,6 +1962,7 @@ pub const Desktop = struct {
         for (steps) |st| try d.hyprCommand(st.cmd);
         d.fit = fit;
         d.plan = singlePlan(fit, d.plan.outputs[0].x);
+        d.fit_windows.request(nowMs());
         log.info("resized {s} to {d}x{d} scale {d:.4}", .{ console.rdp_output_name, fit.width, fit.height, fit.scale() });
         if (d.touch_mode != .off) d.reopenTouch();
     }
@@ -1978,6 +2009,7 @@ pub const Desktop = struct {
         d.plan = plan;
         d.fit = outputFit(&plan, 0);
         d.layout = if (l.count > 1) l.* else null;
+        if (d.entered) d.fit_windows.request(nowMs());
         if (d.pointer_on >= plan.count) d.pointer_on = 0;
         if (d.entered) d.writeRestoreFile();
         for (plan.outputs[0..plan.count]) |*o| log.info("relayout: {s} {d}x{d} scale {d:.4} at {d},{d}", .{
@@ -2760,6 +2792,16 @@ const TestDesk = struct {
         t.h.stop() catch |e| std.debug.panic("fake compositor: {t}", .{e});
     }
 
+    /// How the fake Hyprland journals a command: cut short.
+    fn ipcLine(buf: *[64]u8, cmd: []const u8) []const u8 {
+        return std.fmt.bufPrint(buf, "ipc {s}", .{cmd[0..@min(cmd.len, 56)]}) catch unreachable;
+    }
+
+    fn journaled(t: *TestDesk, cmd: []const u8) bool {
+        var buf: [64]u8 = undefined;
+        return t.journal.find(ipcLine(&buf, cmd)) != null;
+    }
+
     /// `first` journaled before `then`.
     fn expectBefore(t: *TestDesk, first: []const u8, then: []const u8) !void {
         const a = t.journal.find(first);
@@ -2788,6 +2830,40 @@ test "relayout to fewer outputs stops their captures and cursor sessions before 
     try std.testing.expect(t.d.captureAt(0) != null);
     try std.testing.expect(t.journal.find("destroy session RDP-1") == null);
     try std.testing.expectEqual(0, t.h.fake.frames_after_stop.load(.acquire));
+}
+
+test "a resize fits the floating windows once settled, not during a desk look, then places them" {
+    var t: TestDesk = .{};
+    try t.start(1);
+    defer t.stop();
+    const d = t.d;
+    // RDP-1 is 320x200: one window off its right edge, one too wide.
+    t.hy.clients_json =
+        \\[{"address":"0x10","stableId":"1","at":[900,20],"size":[100,50],"floating":true,"monitor":0,"workspace":{"id":1,"name":"1"}},
+        \\ {"address":"0x20","stableId":"2","at":[0,0],"size":[640,100],"floating":true,"monitor":0,"workspace":{"id":1,"name":"1"}}]
+    ;
+    try d.resize(320, 200, 100);
+    var buf: [3][256]u8 = undefined;
+    const off_edge = try hypr.formatMoveWindowPixel(&buf[0], 0x10, 220, 20);
+    const narrower = try hypr.formatResizeWindowPixel(&buf[1], 0x20, 320, 100);
+    const wide_back = try hypr.formatMoveWindowPixel(&buf[2], 0x20, 0, 0);
+    d.fitWindows();
+    try std.testing.expect(!t.journaled(off_edge)); // debounced
+    d.fit_windows.due_ms = nowMs();
+    d.contested_until_ms = nowMs() + 60_000;
+    d.fitWindows();
+    try std.testing.expect(!t.journaled(off_edge));
+    d.contested_until_ms = null;
+    d.fitWindows();
+    try std.testing.expect(t.journaled(off_edge));
+    var lines: [2][64]u8 = undefined;
+    try t.expectBefore(TestDesk.ipcLine(&lines[0], narrower), TestDesk.ipcLine(&lines[1], wide_back));
+    try std.testing.expectEqual(window_fit.Pass.place, d.fit_windows.pass);
+    try std.testing.expectEqual(2, d.fitted.len);
+    // Out of remote mode nothing is due.
+    d.entered = false;
+    d.fitWindows();
+    try std.testing.expect(d.fit_windows.due(std.math.maxInt(i64)) == null);
 }
 
 test "a desktop handed over has its captures stopped first" {
