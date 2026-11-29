@@ -4,6 +4,7 @@
 const std = @import("std");
 const caps = @import("../proto/caps.zig");
 const ptr = @import("../proto/pointer.zig");
+const fastpath = @import("../proto/fastpath.zig");
 const bytes = @import("../core/bytes.zig");
 const cursor_mod = @import("../session/cursor.zig");
 const conn_mod = @import("conn.zig");
@@ -128,6 +129,9 @@ pub fn pump(c: *Conn, t: *const cursor_mod.Tracker) conn_mod.Error!void {
         st.warp_serial = t.warp_serial;
         if (st.shown != .hidden) {
             try c.queueUpdate(.ptr_null, &.{});
+            // Some clients keep drawing their own pointer after a null one: over the painted
+            // cursor they now draw nothing.
+            if (t.painting) try sendTransparent(c);
             st.shown = .hidden;
             st.shape_serial = t.shape_serial;
             st.sent_hidden += 1;
@@ -154,6 +158,27 @@ pub fn pump(c: *Conn, t: *const cursor_mod.Tracker) conn_mod.Error!void {
         queued = true;
     }
     if (queued) try c.flush();
+}
+
+/// 32x32 fits every client (ptr.max_legacy).
+const transparent_side = 32;
+/// No captured cursor hashes the same: a wholly transparent image hides the pointer instead.
+const transparent_hash: u64 = 0x7472_616e_7370_6172;
+
+/// A pointer of nothing: alpha 0 at 32 bpp; at 24 bpp (colour-only clients) AND 1 over black.
+fn sendTransparent(c: *Conn) conn_mod.Error!void {
+    var pixels: [transparent_side * transparent_side * 4]u8 = @splat(0);
+    const img: cursor_mod.Image = .{
+        .width = transparent_side,
+        .height = transparent_side,
+        .stride = transparent_side * 4,
+        .pixels = &pixels,
+        .hot_x = 0,
+        .hot_y = 0,
+        .look = .normal,
+        .hash = transparent_hash,
+    };
+    try sendShape(c, &img);
 }
 
 fn clamp16(v: i32) u16 {
@@ -275,4 +300,79 @@ test "reset starts the cache over (reactivation)" {
     reset(&st, &cc, true);
     try testing.expectEqual(Shown.unknown, st.shown);
     try testing.expectEqualDeep(Decision{ .shape = .{ .kind = .new, .index = 0 } }, decideShape(&st, 16, 16, 9));
+}
+
+/// The fast-path updates a test connection sent (no compression): code and body.
+const SentUpdate = struct { code: fastpath.UpdateCode, body: []const u8 };
+
+fn readUpdates(fd: c_int, buf: []u8, out: []SentUpdate) ![]SentUpdate {
+    var len: usize = 0;
+    while (true) {
+        var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pfd, 1, 0) <= 0) break;
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    var count: usize = 0;
+    var off: usize = 0;
+    while (off < len) : (count += 1) {
+        // fpOutputHeader, a two-byte length, updateHeader, size (MS-RDPBCGR 2.2.9.1.2).
+        const frame = buf[off..][0 .. std.mem.readInt(u16, buf[off + 1 ..][0..2], .big) & 0x7fff];
+        off += frame.len;
+        const size = std.mem.readInt(u16, frame[4..6], .little);
+        out[count] = .{ .code = @fromBackingInt(@intCast(@as(u4, @truncate(frame[3])))), .body = frame[6..][0..size] };
+    }
+    return out[0..count];
+}
+
+test "painted into the frames: the null pointer, then a transparent one, on alpha and colour-only clients" {
+    const gpa = testing.allocator;
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    var tls_ctx: @import("../net/tls.zig").Context = undefined;
+    var auth_cfg: conn_mod.AuthConfig = undefined;
+    var c = Conn.init(gpa, @import("../net/transport.zig").Transport.init(fds[0]), &tls_ctx, &auth_cfg, null, "test");
+    defer c.deinit();
+    c.established = true;
+    var t = cursor_mod.Tracker.init(gpa, .paint);
+    defer t.deinit();
+    var buf: [1 << 14]u8 = undefined;
+    var sent: [4]SentUpdate = undefined;
+
+    // Pointer cache: a New Pointer Update, 32 bpp, alpha 0 everywhere and the AND mask all set.
+    // Colour-only (no pointerCacheSize): a Color Pointer Update at 24 bpp, black under AND 1.
+    for ([_]u16{ 25, 0 }, [_]fastpath.UpdateCode{ .pointer, .color }, [_]usize{ 2, 0 }) |cache, code, head| {
+        const cc: caps.ClientCaps = .{ .pointer_cache_size = cache };
+        reset(&c.pointer, &cc, true);
+        try pump(&c, &t);
+        const updates = try readUpdates(fds[1], &buf, &sent);
+        try testing.expectEqual(2, updates.len);
+        try testing.expectEqual(fastpath.UpdateCode.ptr_null, updates[0].code);
+        try testing.expectEqual(code, updates[1].code);
+        const b = updates[1].body;
+        if (head == 2) try testing.expectEqual(32, std.mem.readInt(u16, b[0..2], .little)); // xorBpp
+        const a = b[head..];
+        try testing.expectEqual(32, std.mem.readInt(u16, a[6..8], .little)); // width
+        try testing.expectEqual(32, std.mem.readInt(u16, a[8..10], .little)); // height
+        const and_len = std.mem.readInt(u16, a[10..12], .little);
+        const xor_len = std.mem.readInt(u16, a[12..14], .little);
+        try testing.expectEqual(32 * 32 * @as(usize, if (head == 2) 4 else 3), xor_len);
+        try testing.expectEqual(32 * 4, and_len);
+        try testing.expect(std.mem.allEqual(u8, a[14..][0..xor_len], 0));
+        try testing.expect(std.mem.allEqual(u8, a[14 + xor_len ..][0..and_len], 0xff));
+        // Once hidden, nothing more.
+        try pump(&c, &t);
+        try testing.expectEqual(0, (try readUpdates(fds[1], &buf, &sent)).len);
+    }
+
+    // A cursor hidden by the compositor, not painted: the null pointer only.
+    t.painting = false;
+    t.hidden = true;
+    c.pointer.shown = .unknown;
+    try pump(&c, &t);
+    const updates = try readUpdates(fds[1], &buf, &sent);
+    try testing.expectEqual(1, updates.len);
+    try testing.expectEqual(fastpath.UpdateCode.ptr_null, updates[0].code);
 }

@@ -170,22 +170,15 @@ pub const Encoder = struct {
             if (!ok) return unsupported("same-view references (ref_pic_list_modification)");
             e.need_idr = true; // the client never saw the probe frames
         } else if (opts.conversion == .fused) {
-            const full = e.fusedFullRange() catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => false,
-            };
-            if (full) {
-                e.need_idr = true; // the client never saw the probe frame
-            } else {
-                // MS-RDPEGFX 3.3.8.3.1 requires full range; radeonsi's EFC emits studio range.
-                log.warn("{s}: fused RGB->NV12 conversion is not full range, using vpp", .{e.vendor});
+            if (try fusedFallback(e.fusedFullRange())) |why| {
+                log.warn("{s}: fused RGB->NV12 conversion {s}, using vpp", .{ e.vendor, why });
                 e.releaseVa();
                 e.hdr.deinit(gpa);
                 var vpp = opts;
                 vpp.conversion = .vpp;
                 e = fresh(gpa, vpp, geo, dev);
                 try e.setup();
-            }
+            } else e.need_idr = true; // the client never saw the probe frame
         }
         log.debug("{s} ({s}): {d}x{d} (coded {d}x{d}) {t} level {d}, {t} {d} kbit/s, conversion {t}", .{
             e.node,       e.vendor,        opts.width,        opts.height,         geo.codedWidth(),  geo.codedHeight(),
@@ -213,6 +206,17 @@ pub const Encoder = struct {
             .vendor = vendorOf(dpy),
             .bitrate = opts.bitrate,
         };
+    }
+
+    /// Why `fusedFullRange`'s outcome rules the fused conversion out (null: it is used).
+    fn fusedFallback(probe: Error!bool) Error!?[]const u8 {
+        const full = probe catch |err| return switch (err) {
+            error.OutOfMemory => err,
+            error.Unsupported => "is not supported by the encoder",
+            else => "failed",
+        };
+        // MS-RDPEGFX 3.3.8.3.1 requires full range; radeonsi's EFC emits studio range.
+        return if (full) null else "is not full range";
     }
 
     /// Encodes a half black, half white frame and checks the NV12 output is full range.
@@ -305,7 +309,7 @@ pub const Encoder = struct {
         return info;
     }
 
-    /// Encode from a BGRX VA surface of the encoder's size.
+    /// Encode from a BGRX VA surface of `rgbSize`, an odd picture's edges repeated.
     pub fn encodeSurface(self: *Encoder, src: c.VASurfaceID, force_idr: bool, out: *std.ArrayList(u8)) Error!FrameInfo {
         if (self.opts.avc444 != null) return error.BadInput;
         const t0 = nowNs();
@@ -485,11 +489,10 @@ pub const Encoder = struct {
         const region = self.inputRegion();
         var additional = [1]c.VASurfaceID{input};
         if (fused) |src| {
-            var pp = pipelineParams(src);
-            if (region) |*r| pp.output_region = r;
+            var pp = pipelineParams(src, if (region) |*r| r else null);
             pp.additional_outputs = &additional;
             pp.num_additional_outputs = 1;
-            try bufs.add(c.VAProcPipelineParameterBufferType, std.mem.asBytes(&pp));
+            try fusedBufferStatus(try bufs.create(c.VAProcPipelineParameterBufferType, std.mem.asBytes(&pp)));
         }
         if (idr) try bufs.add(c.VAEncSequenceParameterBufferType, std.mem.asBytes(&self.seqParams()));
         if (idr or self.rc_dirty) try self.addRateControl(&bufs);
@@ -700,7 +703,8 @@ pub const Encoder = struct {
         // input at an odd size (`paddedInput`).
         const nw = if (views or e.paddedInput()) e.geo.codedWidth() else w;
         const nh = if (views or e.paddedInput()) e.geo.codedHeight() else h;
-        if (!views) try createSurfaces(e.dpy, c.VA_RT_FORMAT_RGB32, c.VA_FOURCC_BGRX, w, h, e.surfaces[src_surface..][0..1]);
+        const sw, const sh = e.rgbSize();
+        if (!views) try createSurfaces(e.dpy, c.VA_RT_FORMAT_RGB32, c.VA_FOURCC_BGRX, sw, sh, e.surfaces[src_surface..][0..1]);
         const inputs: usize = if (views) 2 else 1;
         try createSurfaces(e.dpy, c.VA_RT_FORMAT_YUV420, c.VA_FOURCC_NV12, nw, nh, e.surfaces[nv12_surface..][0..inputs]);
         try createSurfaces(e.dpy, c.VA_RT_FORMAT_YUV420, c.VA_FOURCC_NV12, nw, nh, e.surfaces[recon_base..][0..e.reconCount()]);
@@ -712,7 +716,7 @@ pub const Encoder = struct {
         if (!views and e.opts.conversion == .vpp) {
             if (!e.hasEntrypoint(c.VAProfileNone, c.VAEntrypointVideoProc)) return unsupported("video processing");
             try vaCheck(c.vaCreateConfig(e.dpy, c.VAProfileNone, c.VAEntrypointVideoProc, null, 0, &e.vpp_config), "vaCreateConfig(vpp)");
-            try vaCheck(c.vaCreateContext(e.dpy, e.vpp_config, @intCast(w), @intCast(h), c.VA_PROGRESSIVE, &e.surfaces[nv12_surface], 1, &e.vpp_ctx), "vaCreateContext(vpp)");
+            try vaCheck(c.vaCreateContext(e.dpy, e.vpp_config, @intCast(sw), @intCast(sh), c.VA_PROGRESSIVE, &e.surfaces[nv12_surface], 1, &e.vpp_ctx), "vaCreateContext(vpp)");
         }
 
         // Worst case: 3200 bits per macroblock (A.3.1) plus headers.
@@ -740,7 +744,7 @@ pub const Encoder = struct {
             e.image_derived = true;
         } else {
             var fmt: c.VAImageFormat = .{ .fourcc = c.VA_FOURCC_BGRX, .byte_order = c.VA_LSB_FIRST, .bits_per_pixel = 32 };
-            try vaCheck(c.vaCreateImage(e.dpy, &fmt, @intCast(w), @intCast(h), &e.image), "vaCreateImage");
+            try vaCheck(c.vaCreateImage(e.dpy, &fmt, @intCast(sw), @intCast(sh), &e.image), "vaCreateImage");
         }
     }
 
@@ -790,9 +794,16 @@ pub const Encoder = struct {
         } else {
             for (0..h) |y| @memcpy(base[y * pitch ..][0..row], pixels[y * stride ..][0..row]);
         }
+        // An odd picture's padding repeats its last column and row (`rgbSize`).
+        const sw, const sh = self.rgbSize();
+        if (sw != w) for (0..h) |y| {
+            const last = base[y * pitch + row - 4 ..][0..4];
+            base[y * pitch + row ..][0..4].* = last.*;
+        };
+        if (sh != h) @memcpy(base[h * pitch ..][0 .. @as(usize, sw) * 4], base[(h - 1) * pitch ..][0 .. @as(usize, sw) * 4]);
         try vaCheck(c.vaUnmapBuffer(self.dpy, self.image.buf), "vaUnmapBuffer(image)");
         if (!self.image_derived) {
-            try vaCheck(c.vaPutImage(self.dpy, self.surfaces[src_surface], self.image.image_id, 0, 0, w, h, 0, 0, w, h), "vaPutImage");
+            try vaCheck(c.vaPutImage(self.dpy, self.surfaces[src_surface], self.image.image_id, 0, 0, sw, sh, 0, 0, sw, sh), "vaPutImage");
         }
     }
 
@@ -879,20 +890,30 @@ pub const Encoder = struct {
         return self.opts.avc444 == null and (self.opts.width % 2 != 0 or self.opts.height % 2 != 0);
     }
 
-    /// Where a BGRX picture goes in the NV12 input (null: all of it, no padding).
+    /// The BGRX surface (AVC420): the picture with its sides rounded up to even, the last
+    /// column and row repeated into the padding (`upload`). NV12 subsamples chroma 2x2, and
+    /// from an odd rectangle the driver scales it (radeonsi: by w/(w+1), colour shifting up
+    /// to a pixel across the picture); an even one converts 1:1, the CPU path's edges
+    /// (avc444.toI420Rows).
+    fn rgbSize(self: *const Encoder) [2]u32 {
+        return .{ (self.opts.width + 1) & ~@as(u32, 1), (self.opts.height + 1) & ~@as(u32, 1) };
+    }
+
+    /// What VPP (or the fused conversion) converts, read from the BGRX surface and written to
+    /// the top left of the NV12 input alike (null: whole surfaces, no padding).
     fn inputRegion(self: *const Encoder) ?c.VARectangle {
         if (!self.paddedInput()) return null;
-        return .{ .x = 0, .y = 0, .width = @intCast(self.opts.width), .height = @intCast(self.opts.height) };
+        const sw, const sh = self.rgbSize();
+        return .{ .x = 0, .y = 0, .width = @intCast(sw), .height = @intCast(sh) };
     }
 
     /// BGRX surface -> NV12 surface.
     fn convert(self: *Encoder, src: c.VASurfaceID) Error!void {
         var bufs = BufList{ .dpy = self.dpy, .ctx = self.vpp_ctx };
         defer bufs.destroy();
-        var pp = pipelineParams(src);
         // Read by the driver in vaRenderPicture.
         const region = self.inputRegion();
-        if (region) |*r| pp.output_region = r;
+        const pp = pipelineParams(src, if (region) |*r| r else null);
         try bufs.add(c.VAProcPipelineParameterBufferType, std.mem.asBytes(&pp));
         try vaCheck(c.vaBeginPicture(self.dpy, self.vpp_ctx, self.surfaces[nv12_surface]), "vaBeginPicture(vpp)");
         const rs = c.vaRenderPicture(self.dpy, self.vpp_ctx, &bufs.ids, @intCast(bufs.n));
@@ -902,9 +923,14 @@ pub const Encoder = struct {
     }
 
     /// Full-range BT.709 matrix only (MS-RDPEGFX 3.3.8.3.1), no transfer-function conversion.
-    pub fn pipelineParams(src: c.VASurfaceID) c.VAProcPipelineParameterBuffer {
+    /// `region` (null: whole surfaces) is the source and the destination rectangle: without a
+    /// surface_region the driver scales the whole source into it. It must outlive
+    /// vaRenderPicture.
+    pub fn pipelineParams(src: c.VASurfaceID, region: ?*const c.VARectangle) c.VAProcPipelineParameterBuffer {
         var pp: c.VAProcPipelineParameterBuffer = .{};
         pp.surface = src;
+        pp.surface_region = region;
+        pp.output_region = region;
         pp.surface_color_standard = c.VAProcColorStandardBT709;
         pp.output_color_standard = c.VAProcColorStandardBT709;
         pp.input_color_properties.color_range = c.VA_SOURCE_RANGE_FULL;
@@ -1042,11 +1068,18 @@ const BufList = struct {
     n: usize = 0,
 
     fn add(l: *BufList, kind: c_int, data: []const u8) Error!void {
+        try vaCheck(try l.create(kind, data), "vaCreateBuffer");
+    }
+
+    /// vaCreateBuffer's status, for a caller to tell a refused type from a failure.
+    fn create(l: *BufList, kind: c_int, data: []const u8) Error!c.VAStatus {
         if (l.n == l.ids.len) return error.Vaapi;
         var id: c.VABufferID = c.VA_INVALID_ID;
-        try vaCheck(c.vaCreateBuffer(l.dpy, l.ctx, @intCast(kind), @intCast(data.len), 1, @constCast(data.ptr), &id), "vaCreateBuffer");
+        const st = c.vaCreateBuffer(l.dpy, l.ctx, @intCast(kind), @intCast(data.len), 1, @constCast(data.ptr), &id);
+        if (st != c.VA_STATUS_SUCCESS) return st;
         l.ids[l.n] = id;
         l.n += 1;
+        return st;
     }
 
     fn destroy(l: *BufList) void {
@@ -1065,6 +1098,13 @@ fn createSurfaces(dpy: c.VADisplay, rt_format: c_int, fourcc: c_int, w: u32, h: 
 }
 
 var next_instance = std.atomic.Value(u64).init(1);
+
+/// The fused conversion's buffer in the encode context: drivers without the conversion (iHD)
+/// refuse its type. A capability, error.Unsupported, which init's probe turns into vpp.
+fn fusedBufferStatus(st: c.VAStatus) Error!void {
+    if (st == c.VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE) return error.Unsupported;
+    return vaCheck(st, "vaCreateBuffer(fused conversion)");
+}
 
 fn vaCheck(st: c.VAStatus, what: []const u8) Error!void {
     if (st == c.VA_STATUS_SUCCESS) return;
@@ -1175,6 +1215,16 @@ const testing = std.testing;
 fn haveGpu() bool {
     for (&render_nodes) |n| if (c.access(n.ptr, c.R_OK | c.W_OK) == 0) return true;
     return false;
+}
+
+test "fused conversion: a refused buffer type, a failure or studio range fall back to vpp" {
+    try testing.expectError(error.Unsupported, fusedBufferStatus(c.VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE));
+    try fusedBufferStatus(c.VA_STATUS_SUCCESS);
+    try testing.expectEqualStrings("is not supported by the encoder", (try Encoder.fusedFallback(error.Unsupported)).?);
+    try testing.expectEqualStrings("failed", (try Encoder.fusedFallback(error.Vaapi)).?);
+    try testing.expectEqualStrings("is not full range", (try Encoder.fusedFallback(false)).?);
+    try testing.expectEqual(null, try Encoder.fusedFallback(true));
+    try testing.expectError(error.OutOfMemory, Encoder.fusedFallback(error.OutOfMemory));
 }
 
 test "render node names" {
@@ -1306,6 +1356,58 @@ test "GPU: AVC420 at odd sizes: coded-size input, the picture converted into its
         };
         try testing.expectEqual(0, off);
         for (uv) |v| try testing.expect(@abs(@as(i32, v) - 128) <= 3);
+    }
+}
+
+/// BGRX with neighbouring pixels apart in every channel; `w` x `h` of a `pw` x `ph` picture, its
+/// last column and row repeated past it.
+fn fillColourPattern(buf: []u8, w: u32, h: u32, pw: u32, ph: u32) void {
+    for (0..h) |y| for (0..w) |x| {
+        const sx = @min(x, pw - 1);
+        const sy = @min(y, ph - 1);
+        buf[(y * w + x) * 4 ..][0..4].* = .{ @truncate(sx * 37 + sy * 11), @truncate(sx * 5 + sy * 71), @truncate(sx * 19 ^ sy * 3), 0 };
+    };
+}
+
+test "GPU: AVC420 at an odd size converts as the even size with the edges repeated, chroma unscaled" {
+    if (!haveGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // Converting the odd rectangle itself, radeonsi scaled the chroma: 90% of it differed at
+    // 1001x777; at 1001x700 none at the left edge, most at the right.
+    for ([_][2]u32{ .{ 1001, 777 }, .{ 1001, 700 }, .{ 1000, 777 }, .{ 333, 211 } }) |size| {
+        for ([_]ColorConversion{ .vpp, .fused }) |conversion| {
+            const w = size[0];
+            const h = size[1];
+            const ew = (w + 1) & ~@as(u32, 1);
+            const eh = (h + 1) & ~@as(u32, 1);
+            // The odd picture's NV12, then the even one's.
+            var y: [2][]u8 = undefined;
+            var uv: [2][]u8 = undefined;
+            for (&y, &uv) |*a, *b| {
+                a.* = try gpa.alloc(u8, @as(usize, w) * h);
+                b.* = try gpa.alloc(u8, @as(usize, ew) * (eh / 2));
+            }
+            defer for (y, uv) |a, b| {
+                gpa.free(a);
+                gpa.free(b);
+            };
+            for (y, uv, [_]u32{ w, ew }, [_]u32{ h, eh }) |py, puv, pw, ph| {
+                var enc = Encoder.init(gpa, .{ .width = pw, .height = ph, .crop = false, .rate_control = .cqp, .conversion = conversion, .verify = true }) catch |err| switch (err) {
+                    error.Unsupported, error.VaInit, error.OpenDevice => return error.SkipZigTest,
+                    else => return err,
+                };
+                defer enc.deinit();
+                const px = try gpa.alloc(u8, @as(usize, pw) * ph * 4);
+                defer gpa.free(px);
+                fillColourPattern(px, pw, ph, w, h);
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(gpa);
+                _ = try enc.encode(px, @as(usize, pw) * 4, false, &out);
+                try enc.readInput(.main, w, h, py, puv);
+            }
+            try testing.expectEqualSlices(u8, y[1], y[0]);
+            try testing.expectEqualSlices(u8, uv[1], uv[0]);
+        }
     }
 }
 
