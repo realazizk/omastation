@@ -31,6 +31,12 @@
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/state/LayerState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/managers/EventManager.hpp>
+#include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/state/WorkspaceState.hpp>
+#include <hyprland/src/state/WorkspaceQuery.hpp>
+#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/helpers/MiscFunctions.hpp>
 #include <hyprland/src/debug/log/Logger.hpp>
 
@@ -620,6 +626,73 @@ namespace CursorInfo {
     }
 }
 
+// ---- `hyprctl omastation-announce` ----
+//
+// The focused monitor and the workspace it shows, said again as Hyprland's own events. A
+// workspace switch reaches socket2 without the monitor that switched, and Quickshell (so
+// Omarchy's bar) credits it to the one it thinks has focus. omastation moves the desk's
+// workspaces to an RDP output one by one, the desk monitor switching to the next as each goes,
+// and the bar came out showing a workspace another monitor showed until the next switch (none of
+// 1-5 lit, a stray number after them). Asked once things have settled: `focusedmon` sets the
+// focused monitor and what it shows, and a `workspacev2` from it has Omarchy's bar ask Hyprland.
+//
+// Hyprland makes workspaces along the way too: the one a new output starts on, the ones a monitor
+// falls back to as its own goes, all destroyed again a moment later. An answer to a refresh that
+// Quickshell asked for before such a destruction names one as a monitor's workspace and makes it
+// again, and its refreshes never drop one (a stray number after a click). So the workspaces made
+// lately that are gone are said to be destroyed again first.
+
+namespace Announce {
+
+    static SP<SHyprCtlCommand> g_command;
+
+    struct SMade {
+        WORKSPACEID                           id;
+        std::string                           name;
+        std::chrono::steady_clock::time_point at;
+    };
+    static std::vector<SMade>  g_made;
+    static CHyprSignalListener g_onCreated;
+    // Longer than an RDP connect or disconnect takes, the announce coming 800 ms after it.
+    constexpr auto MADE_WINDOW = std::chrono::seconds(30);
+
+    static void onCreated(PHLWORKSPACEREF ref) {
+        const auto WS = ref.lock();
+        if (!WS || WS->m_isSpecialWorkspace)
+            return;
+        const auto NOW = std::chrono::steady_clock::now();
+        std::erase_if(g_made, [&](const SMade& made) { return NOW - made.at > MADE_WINDOW; });
+        if (g_made.size() < 64)
+            g_made.push_back({.id = WS->m_id, .name = WS->m_name, .at = NOW});
+    }
+
+    // Those made lately and gone since, each once.
+    static void sayDestroyed() {
+        std::vector<WORKSPACEID> said;
+        for (const auto& made : g_made) {
+            if (std::ranges::find(said, made.id) != said.end() || State::workspaceState()->query().id(made.id).run())
+                continue;
+            said.push_back(made.id);
+            g_pEventManager->postEvent(SHyprIPCEvent{.event = "destroyworkspace", .data = made.name});
+            g_pEventManager->postEvent(SHyprIPCEvent{.event = "destroyworkspacev2", .data = std::to_string(made.id) + "," + made.name});
+        }
+        g_made.clear();
+    }
+
+    static std::string answer(eHyprCtlOutputFormat, std::string) {
+        sayDestroyed();
+        const auto MON = Desktop::focusState()->monitor();
+        if (!MON || !MON->m_activeWorkspace)
+            return "no focused monitor";
+        const auto WS = MON->m_activeWorkspace;
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "focusedmon", .data = MON->m_name + "," + WS->m_name});
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "focusedmonv2", .data = MON->m_name + "," + std::to_string(WS->m_id)});
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "workspace", .data = WS->m_name});
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "workspacev2", .data = std::to_string(WS->m_id) + "," + WS->m_name});
+        return "ok";
+    }
+}
+
 // ---- loading ----
 
 // GNU build ID of the running Hyprland executable, lowercase hex.
@@ -749,6 +822,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     } catch (...) { CursorInfo::g_command = nullptr; }
     if (!CursorInfo::g_command)
         Log::logger->log(Log::ERR, "[omastation] cannot register `hyprctl omastation-cursor`: RDP pointer hotspots are estimated");
+    try {
+        Announce::g_command = HyprlandAPI::registerHyprCtlCommand(g_handle, SHyprCtlCommand{.name = "omastation-announce", .exact = true, .fn = Announce::answer});
+    } catch (...) { Announce::g_command = nullptr; }
+    if (!Announce::g_command)
+        Log::logger->log(Log::ERR, "[omastation] cannot register `hyprctl omastation-announce`: bars may show the wrong workspace after an RDP connect");
+    else
+        Announce::g_onCreated = Event::bus()->m_events.workspace.created.listen([](PHLWORKSPACEREF ws) { Announce::onCreated(ws); });
 
     Log::logger->log(Log::INFO,
                      "[omastation] loaded for Hyprland build {}: protected windows {}, absolute motion cursor fix {}, RDP frames without the cursor {}, "
@@ -767,4 +847,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 APICALL EXPORT void PLUGIN_EXIT() {
     // Hyprland removes the hooks itself. The capture handlers hkCursorCreateFrame set on frames
     // still pending stay: an unload with such a frame outstanding is unsafe.
+    // The event bus does not know plugins: its listener goes before the code it calls.
+    Announce::g_onCreated.reset();
+    Announce::g_made.clear();
 }

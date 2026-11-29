@@ -415,6 +415,7 @@ pub const Desktop = struct {
         errdefer d.leave();
         d.writeRestoreFile();
         d.installScaleWatch();
+        announceLater(d.ipc);
         if (d.multi()) {
             for (d.plan.outputs[0..d.plan.count]) |*o| log.info("remote mode: {s} {d}x{d} scale {d:.4} at {d},{d}", .{
                 o.name(), o.width, o.height, @as(f64, @floatFromInt(o.scale_k)) / 120.0, o.x, o.y,
@@ -873,6 +874,30 @@ pub const Desktop = struct {
         d.blocks = &.{};
         d.removeBlocksFile();
         log.info("console restored ({d} monitor(s))", .{countPhysicalOn(d.monitors)});
+        announceLater(d.ipc);
+    }
+
+    /// How long after the outputs change hands omastation's plugin says again which monitor has
+    /// focus and what it shows: past the Hyprland events of the change, Omarchy's reconciles and
+    /// the answers to the refreshes Omarchy's bar asked for along the way.
+    pub const announce_delay_ms = 800;
+
+    /// `hyprctl omastation-announce` (plugin/omastation-plugin.cpp) once the change has settled,
+    /// from a thread of its own: the session goes on meanwhile. Clients that credit a workspace
+    /// switch to the monitor they think has focus (Quickshell, so Omarchy's bar) came out of an
+    /// RDP connect showing a workspace another monitor had shown. Without the plugin, nothing.
+    fn announceLater(ipc: hypr.Ipc) void {
+        const t = std.Thread.spawn(.{}, announceAfter, .{ipc}) catch |err| {
+            log.debug("no thread to announce the focused monitor: {t}", .{err});
+            return;
+        };
+        t.detach();
+    }
+
+    fn announceAfter(ipc: hypr.Ipc) void {
+        sleepMs(announce_delay_ms);
+        ipc.command(std.heap.page_allocator, "omastation-announce") catch |err|
+            log.debug("announcing the focused monitor to Hyprland's clients failed (no plugin?): {t}", .{err});
     }
 
     /// The workspace RDP-1 shows now (not a special one).
