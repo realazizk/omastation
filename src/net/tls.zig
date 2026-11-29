@@ -209,9 +209,16 @@ pub fn generateSelfSigned(cert_path: [:0]const u8, key_path: [:0]const u8, hostn
     _ = c.X509_gmtime_adj(c.X509_getm_notAfter(x), 10 * 365 * 24 * 3600);
     _ = c.X509_set_pubkey(x, pkey);
 
-    const name = c.X509_get_subject_name(x);
-    _ = c.X509_NAME_add_entry_by_txt(name, "CN", c.MBSTRING_ASC, hostname.ptr, -1, -1, 0);
-    _ = c.X509_set_issuer_name(x, name);
+    // A name of our own: OpenSSL 4 hands out the certificate's names read-only.
+    const name = c.X509_NAME_new() orelse return error.CertificateFailed;
+    defer c.X509_NAME_free(name);
+    if (c.X509_NAME_add_entry_by_txt(name, "CN", c.MBSTRING_ASC, hostname.ptr, -1, -1, 0) != 1 or
+        c.X509_set_subject_name(x, name) != 1 or
+        c.X509_set_issuer_name(x, name) != 1)
+    {
+        logErrors("name");
+        return error.CertificateFailed;
+    }
 
     var v3: c.X509V3_CTX = undefined;
     c.X509V3_set_ctx(&v3, x, x, null, null, 0);
@@ -301,6 +308,18 @@ test "generate certificate and load context" {
     var st: c.struct_stat = undefined;
     try std.testing.expectEqual(@as(c_int, 0), c.stat(key.ptr, &st));
     try std.testing.expectEqual(@as(c_uint, 0o600), st.st_mode & 0o777);
+
+    // Self-signed: the subject and the issuer both name the host.
+    const bio = c.BIO_new_file(cert.ptr, "r") orelse return error.TestUnexpectedResult;
+    defer _ = c.BIO_free(bio);
+    const x = c.PEM_read_bio_X509(bio, null, null, null) orelse return error.TestUnexpectedResult;
+    defer c.X509_free(x);
+    var nbuf: [128]u8 = undefined;
+    for ([_]?*const c.X509_NAME{ c.X509_get_subject_name(x), c.X509_get_issuer_name(x) }) |n| {
+        const s = c.X509_NAME_oneline(n, &nbuf, nbuf.len);
+        try std.testing.expect(s != null);
+        try std.testing.expectEqualStrings("/CN=omastation-test", std.mem.span(@as([*:0]const u8, @ptrCast(s))));
+    }
 
     // Loading an existing pair must not regenerate it.
     var ctx2 = try Context.init(std.testing.allocator, cert, key, "omastation-test");
