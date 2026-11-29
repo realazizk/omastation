@@ -31,6 +31,8 @@
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/state/LayerState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/managers/EventManager.hpp>
 #include <hyprland/src/helpers/MiscFunctions.hpp>
 #include <hyprland/src/debug/log/Logger.hpp>
 
@@ -620,6 +622,33 @@ namespace CursorInfo {
     }
 }
 
+// ---- `hyprctl omastation-announce` ----
+//
+// The focused monitor and the workspace it shows, said again as Hyprland's own events. A
+// workspace switch reaches socket2 without the monitor that switched, and Quickshell (so
+// Omarchy's bar) credits it to the one it thinks has focus. omastation moves the desk's
+// workspaces to an RDP output one by one, the desk monitor switching to the next as each goes,
+// and the bar came out showing a workspace another monitor showed until the next switch (none of
+// 1-5 lit, a stray number after them). Asked once things have settled: `focusedmon` sets the
+// focused monitor and what it shows, and a `workspacev2` from it has Omarchy's bar ask Hyprland.
+
+namespace Announce {
+
+    static SP<SHyprCtlCommand> g_command;
+
+    static std::string answer(eHyprCtlOutputFormat, std::string) {
+        const auto MON = Desktop::focusState()->monitor();
+        if (!MON || !MON->m_activeWorkspace)
+            return "no focused monitor";
+        const auto WS = MON->m_activeWorkspace;
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "focusedmon", .data = MON->m_name + "," + WS->m_name});
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "focusedmonv2", .data = MON->m_name + "," + std::to_string(WS->m_id)});
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "workspace", .data = WS->m_name});
+        g_pEventManager->postEvent(SHyprIPCEvent{.event = "workspacev2", .data = std::to_string(WS->m_id) + "," + WS->m_name});
+        return "ok";
+    }
+}
+
 // ---- loading ----
 
 // GNU build ID of the running Hyprland executable, lowercase hex.
@@ -749,6 +778,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     } catch (...) { CursorInfo::g_command = nullptr; }
     if (!CursorInfo::g_command)
         Log::logger->log(Log::ERR, "[omastation] cannot register `hyprctl omastation-cursor`: RDP pointer hotspots are estimated");
+    try {
+        Announce::g_command = HyprlandAPI::registerHyprCtlCommand(g_handle, SHyprCtlCommand{.name = "omastation-announce", .exact = true, .fn = Announce::answer});
+    } catch (...) { Announce::g_command = nullptr; }
+    if (!Announce::g_command)
+        Log::logger->log(Log::ERR, "[omastation] cannot register `hyprctl omastation-announce`: bars may show the wrong workspace after an RDP connect");
 
     Log::logger->log(Log::INFO,
                      "[omastation] loaded for Hyprland build {}: protected windows {}, absolute motion cursor fix {}, RDP frames without the cursor {}, "
