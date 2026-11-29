@@ -57,6 +57,9 @@ pub const Options = struct {
     retry_ms: i64 = 3000,
     /// ...and given up on after this long.
     give_up_ms: i64 = 20_000,
+    /// Locked with a monitor lit too: one nobody looks at (a virtual monitor from an EDID file, a
+    /// dummy plug) on a machine that signs in by itself.
+    always: bool = false,
 };
 
 pub const Outcome = enum { not_headless, locked, gave_up, unknown };
@@ -92,10 +95,11 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
         log.warn("the monitors cannot be listed ({t}): the session is not locked at start", .{err});
         return .unknown;
     };
-    if (!isHeadless(monitors)) return .not_headless;
-    if (monitors.len == 0) {
+    const headless = isHeadless(monitors);
+    if (!headless and !o.always) return .not_headless;
+    if (headless and monitors.len == 0) {
         bringUpFallback(ipc, gpa);
-    } else {
+    } else if (headless) {
         // FALLBACK is up (omastation restarted with nobody connected): loading the plugin
         // reloaded Hyprland's config, and Omarchy took what FALLBACK shows into its own block.
         ipc.command(gpa, unmerge_command) catch |err| log.debug("giving the workspaces their numbers back failed: {t}", .{err});
@@ -108,7 +112,9 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
         if (status) |s| {
             answered = true;
             if (s.holds()) {
-                if (s.secure)
+                if (!headless)
+                    log.info("--lock-at-start: the session is locked until a client signs in", .{})
+                else if (s.secure)
                     log.info("no monitor at the desk: the session is locked until a client signs in", .{})
                 else
                     log.info("no screen at all: the session's lock engages with the first one (a monitor, or a client's), until a client signs in", .{});
@@ -126,10 +132,11 @@ pub fn lockAtStart(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, o: Options) Out
         }
         sleepMs(250);
     }
+    const why = if (headless) "no monitor at the desk" else "--lock-at-start";
     if (answered) {
-        log.warn("no monitor at the desk, and the session did not lock within {d} s: it stays open until a client signs in and leaves", .{@divTrunc(o.give_up_ms, 1000)});
+        log.warn("{s}, and the session did not lock within {d} s: it stays open until a client signs in and leaves", .{ why, @divTrunc(o.give_up_ms, 1000) });
     } else {
-        log.warn("no monitor at the desk, and the lock screen never answered `{s}`: the session may stay open until a client signs in and leaves", .{o.status_command});
+        log.warn("{s}, and the lock screen never answered `{s}`: the session may stay open until a client signs in and leaves", .{ why, o.status_command });
     }
     return .gave_up;
 }
