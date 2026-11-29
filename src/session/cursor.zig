@@ -150,7 +150,7 @@ pub const Tracker = struct {
     /// image (hide_on_key_press toggles within ~100 ms), so painting waits `fallback_after_ms`.
     fn onEmpty(t: *Tracker, img: Captured, shown: Shown, now_ms: i64) bool {
         if (!t.works and t.mode != .client) {
-            // Stock Hyprland's capture, or a hidden cursor.
+            // Hyprland's capture without the plugin's fix, or a hidden cursor.
             t.judged = true;
             if (!t.logged_empty) {
                 t.logged_empty = true;
@@ -352,7 +352,7 @@ test "auto: painted until the first real image, then the client draws it" {
     try testing.expect(t.painting);
     const empty = solid(4, .{ 0, 0, 0, 0 });
     try testing.expect(!try t.onImage(cap(4, &empty), .unknown, 0));
-    try testing.expect(t.painting); // could be stock Hyprland
+    try testing.expect(t.painting); // could be Hyprland without the plugin's capture fix
     try testing.expect(!t.works);
     try testing.expect(t.judged);
     const white = solid(4, .{ 255, 255, 255, 255 });
@@ -368,7 +368,7 @@ test "auto: painted until the first real image, then the client draws it" {
     try testing.expect(t.shape_serial != s);
 }
 
-test "stock Hyprland: every image empty, painted all along" {
+test "no capture fix (no plugin): every image empty, painted all along" {
     var t = Tracker.init(testing.allocator, .auto);
     defer t.deinit();
     const empty = solid(24, .{ 0, 0, 0, 0 });
@@ -460,7 +460,7 @@ test "client mode trusts the capture: an empty image hides the pointer even whil
     try testing.expect(!t.painting);
 }
 
-test "stock Hyprland with the plugin (every image empty, a cursor drawn): painted all along" {
+test "the plugin without its capture fix (every image empty, a cursor drawn): painted all along" {
     var t = Tracker.init(testing.allocator, .auto);
     defer t.deinit();
     const empty = solid(24, .{ 0, 0, 0, 0 });

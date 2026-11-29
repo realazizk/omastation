@@ -5,7 +5,9 @@
 // 3. RDP outputs' own frames leave out the software cursor (the client draws it);
 // 4. `hyprctl omastation-cursor` reports the cursor image's scale, hotspot and visibility;
 // 5. capturing a window whose monitor is gone fails instead of crashing Hyprland;
-// 6. so does a capture request (output frame, cursor frame) reaching it after its output went.
+// 6. so does a capture request (output frame, cursor frame) reaching it after its output went;
+// 7. the cursor capture gives the cursor (Hyprland's gives an empty image), so RDP clients
+//    draw the real pointer.
 // It only loads into the Hyprland build it was compiled for; a hook that cannot
 // be installed is skipped.
 
@@ -19,6 +21,10 @@
 #include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/protocols/core/Seat.hpp>
 #include <hyprland/src/render/Texture.hpp>
+#include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/pass/ClearPassElement.hpp>
+#include <hyprland/src/render/pass/TexPassElement.hpp>
+#include <hyprland/src/managers/permissions/DynamicPermissionManager.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/desktop/view/Window.hpp>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
@@ -81,6 +87,21 @@ struct SSessionType {
 struct SCursorPending {
     friend constexpr auto privateMember(SCursorPending);
 };
+struct SCursorClient {
+    friend constexpr auto privateMember(SCursorClient);
+};
+struct SCursorFormat {
+    friend constexpr auto privateMember(SCursorFormat);
+};
+struct SCursorHotspot {
+    friend constexpr auto privateMember(SCursorHotspot);
+};
+struct SCursorBufferSize {
+    friend constexpr auto privateMember(SCursorBufferSize);
+};
+struct SCursorConstraintsChanged {
+    friend constexpr auto privateMember(SCursorConstraintsChanged);
+};
 struct SCursorSource {
     friend constexpr auto privateMember(SCursorSource);
 };
@@ -101,6 +122,11 @@ template struct SPrivate<SOnCursorMoved, &Pointer::CPointerManager::onCursorMove
 template struct SPrivate<SManagedSessions, &Screenshare::CScreenshareManager::m_managedSessions>;
 template struct SPrivate<SSessionType, &Screenshare::CScreenshareSession::m_type>;
 template struct SPrivate<SCursorPending, &Screenshare::CCursorshareSession::m_pendingFrame>;
+template struct SPrivate<SCursorClient, &Screenshare::CCursorshareSession::m_client>;
+template struct SPrivate<SCursorFormat, &Screenshare::CCursorshareSession::m_format>;
+template struct SPrivate<SCursorHotspot, &Screenshare::CCursorshareSession::m_hotspot>;
+template struct SPrivate<SCursorBufferSize, &Screenshare::CCursorshareSession::m_bufferSize>;
+template struct SPrivate<SCursorConstraintsChanged, &Screenshare::CCursorshareSession::m_constraintsChanged>;
 template struct SPrivate<SCursorSource, &CImageCopyCaptureCursorSession::m_source>;
 template struct SPrivate<SSourceMonitor, &CImageCaptureSource::m_monitor>;
 template struct SPrivate<SSourceWindow, &CImageCaptureSource::m_window>;
@@ -324,28 +350,28 @@ namespace GoneMonitor {
 
 // ---- capture requests for an output that is gone ----
 // A capture request can reach Hyprland after its output went: an RDP output removed
-// while a client's next frame was on its way, a monitor unplugged. Hyprland 0.56 then
-// reads the gone monitor and crashes. Instead:
+// while a client's next frame was on its way, a monitor unplugged or disabled. Hyprland
+// 0.56 then reads the gone monitor, or renders through it, and crashes. Instead:
 // a. a new frame of a stopped output session gets the normal transform (the
 //    frame's constructor reads it); capturing it then fails with `stopped`;
 // b. a cursor session's pending frame, copied at the next cursor change through
-//    its monitor, fails;
+//    its monitor, fails (in CursorCapture::hkCopy);
 // c. a cursor frame captured on a gone output (whose capture reads a window the
 //    output source does not have) fails with `stopped`.
 
 namespace GoneOutput {
 
     static CFunctionHook* g_transform   = nullptr;
-    static CFunctionHook* g_cursorCopy  = nullptr;
     static CFunctionHook* g_cursorFrame = nullptr;
 
-    // Removed, though something may still hold it.
+    // Removed, though something may still hold it, or disabled: rendering through a disabled
+    // monitor crashes as well (upstream #16533).
     static bool gone(const PHLMONITOR& monitor) {
-        return !monitor || !State::monitorState()->contains(monitor);
+        return !monitor || !State::monitorState()->contains(monitor) || !monitor->m_enabled;
     }
 
     static void report(std::string_view what) {
-        Log::logger->log(Log::ERR, "[omastation] {} of an output that is gone: failed instead of crashing Hyprland", what);
+        Log::logger->log(Log::ERR, "[omastation] {} of an output that is gone or disabled: failed instead of crashing Hyprland", what);
     }
 
     using FTransform = wl_output_transform (*)(const void*);
@@ -363,19 +389,6 @@ namespace GoneOutput {
             }
         } catch (...) {}
         return rc<FTransform>(g_transform->m_original)(thisptr);
-    }
-
-    using FCursorCopy = bool (*)(void*);
-
-    static bool hkCursorCopy(void* thisptr) {
-        try {
-            const auto& PENDING = sc<Screenshare::CCursorshareSession*>(thisptr)->*privateMember(SCursorPending{});
-            if (PENDING.monitor && gone(PENDING.monitor)) {
-                report("a cursor image");
-                return false;
-            }
-        } catch (...) {}
-        return rc<FCursorCopy>(g_cursorCopy->m_original)(thisptr);
     }
 
     // The cursor session's source: an output that is gone, or a window without one.
@@ -414,6 +427,134 @@ namespace GoneOutput {
                 frame->sendFailed(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
             });
         } catch (...) {}
+    }
+}
+
+// ---- the cursor capture gives the cursor ----
+// Hyprland 0.56's cursor capture (ext-image-copy-capture's cursor session) gives an empty image
+// of every cursor, so the pointer would be painted into the frames: its constraints follow theme
+// cursors only, it draws only an image that is a theme buffer and a client's surface at once
+// (never the case), and it draws with the monitor's projection, in which a cursor-sized box
+// covers a fraction of a pixel. Instead:
+// a. the constraints follow every cursor: a theme cursor's size and format, a client's cursor
+//    surface's size in ARGB8888 (it is drawn into the capture buffer);
+// b. the cursor is drawn whole into the capture buffer, projected onto the buffer itself: a
+//    theme cursor, or a client's cursor surface whether its buffer is shm or on the GPU;
+// c. a theme cursor is copied straight into a shm capture buffer, without the GPU;
+// d. a frame pending across a change of the cursor's size fails instead of taking the new image
+//    cropped or padded: the client captures again, into a buffer of the new size.
+// Hyprland runs the session's copy at every cursor change (a new cursor, a cursor surface's
+// commit, its hiding): an image follows each change at once.
+
+namespace CursorCapture {
+
+    static CFunctionHook* g_constraints = nullptr;
+    static CFunctionHook* g_render      = nullptr;
+    static CFunctionHook* g_copy        = nullptr;
+
+    using CSession = Screenshare::CCursorshareSession;
+
+    static bool allowed(CSession* session) {
+        return g_pDynamicPermissionManager->clientPermissionMode(session->*privateMember(SCursorClient{}), PERMISSION_TYPE_CURSOR_POS) == PERMISSION_RULE_ALLOW_MODE_ALLOW;
+    }
+
+    // In place of calculateConstraints(). No cursor (hidden): the constraints stay, and
+    // render() draws it transparent.
+    static void hkCalculateConstraints(void* thisptr) {
+        auto* const SESSION                                  = sc<CSession*>(thisptr);
+        SESSION->*privateMember(SCursorConstraintsChanged{}) = true;
+        const auto& IMAGE                                    = Pointer::mgr()->currentCursorImage();
+        DRMFormat   format                                   = DRM_FORMAT_ARGB8888;
+        if (IMAGE.pBuffer) {
+            const auto SHM = IMAGE.pBuffer->shm();
+            if (!SHM.success) // theme cursors are shm
+                return;
+            format = SHM.format;
+        } else if (!IMAGE.surface || IMAGE.size.x <= 0 || IMAGE.size.y <= 0)
+            return;
+        SESSION->*privateMember(SCursorFormat{})     = format;
+        SESSION->*privateMember(SCursorHotspot{})    = IMAGE.hotspot;
+        SESSION->*privateMember(SCursorBufferSize{}) = IMAGE.size;
+    }
+
+    // In place of render(), between copy()'s begin and end of rendering into the buffer.
+    static void hkRender(void* thisptr) {
+        auto* const    SESSION  = sc<CSession*>(thisptr);
+        const Vector2D SIZE     = SESSION->*privateMember(SCursorBufferSize{});
+        const auto&    PENDING  = SESSION->*privateMember(SCursorPending{});
+        const bool     OVERLAPS = Pointer::mgr()->getCursorBoxGlobal().overlaps(PENDING.sourceBoxCallback());
+        auto&          renderer = *g_pHyprRenderer;
+
+        renderer.m_renderData.fbSize = SIZE;
+        renderer.setProjectionType(Render::RPT_EXPORT);
+        renderer.m_renderData.transformDamage = false;
+        renderer.setViewport(0, 0, SIZE.x, SIZE.y);
+        renderer.startRenderPass();
+        if (!allowed(SESSION) || !OVERLAPS)
+            renderer.draw(CClearPassElement::SClearData{Colors::BLACK}); // as Hyprland: not allowed, or not on the captured output
+        else if (const auto TEX = Pointer::mgr()->getCurrentCursorTexture(); !TEX)
+            renderer.draw(CClearPassElement::SClearData{{0, 0, 0, 0}}); // hidden
+        else {
+            // Over transparent: the buffer holds an older image, or nothing yet. A texture is
+            // drawn only inside the damage given with it.
+            renderer.draw(CClearPassElement::SClearData{{0, 0, 0, 0}});
+            renderer.draw(CTexPassElement::SRenderData{.tex = TEX, .box = {{}, TEX->m_size}}, CRegion{CBox{{}, SIZE}});
+        }
+        renderer.m_renderData.blockScreenShader = true;
+    }
+
+    // A theme cursor into a shm capture buffer of its size; false when it has to be drawn.
+    static bool copyTheme(CSession* session) {
+        auto&       pending = session->*privateMember(SCursorPending{});
+        const auto& IMAGE   = Pointer::mgr()->currentCursorImage();
+        if (!IMAGE.pBuffer || !pending.buffer || !pending.callback || !pending.monitor || !pending.sourceBoxCallback || !allowed(session) ||
+            !Pointer::mgr()->getCursorBoxGlobal().overlaps(pending.sourceBoxCallback()))
+            return false;
+        const auto SRC = IMAGE.pBuffer->shm();
+        const auto DST = pending.buffer->shm();
+        if (!SRC.success || !DST.success || SRC.format != DRM_FORMAT_ARGB8888 || DST.format != SRC.format || SRC.size != DST.size || SRC.size.x <= 0 ||
+            SRC.size.y <= 0)
+            return false;
+        const size_t ROW = sc<size_t>(SRC.size.x) * 4, ROWS = sc<size_t>(SRC.size.y);
+        if (sc<size_t>(SRC.stride) < ROW || sc<size_t>(DST.stride) < ROW)
+            return false;
+        // A theme buffer's length is one row, though it maps them all.
+        auto [src, srcFormat, srcLen] = IMAGE.pBuffer->beginDataPtr(0);
+        auto [dst, dstFormat, dstLen] = pending.buffer->beginDataPtr(0);
+        const bool COPIED             = src && dst && dstLen >= (ROWS - 1) * DST.stride + ROW;
+        if (COPIED) {
+            for (size_t y = 0; y < ROWS; ++y)
+                std::memcpy(dst + y * DST.stride, src + y * SRC.stride, ROW);
+        }
+        IMAGE.pBuffer->endDataPtr();
+        pending.buffer->endDataPtr();
+        if (!COPIED)
+            return false;
+        auto callback                                        = pending.callback;
+        pending.pending                                      = false;
+        session->*privateMember(SCursorConstraintsChanged{}) = false;
+        callback(Screenshare::RESULT_TIMESTAMP);
+        callback(Screenshare::RESULT_COPIED);
+        return true;
+    }
+
+    using FCopy = bool (*)(void*);
+
+    static bool hkCopy(void* thisptr) {
+        auto* const SESSION = sc<CSession*>(thisptr);
+        try {
+            const auto& PENDING = SESSION->*privateMember(SCursorPending{});
+            if (PENDING.monitor && GoneOutput::gone(PENDING.monitor)) {
+                GoneOutput::report("a cursor image");
+                return false;
+            }
+            // share() takes buffers of the current size only: this frame was pending across a change.
+            if (PENDING.buffer && PENDING.buffer->size != SESSION->*privateMember(SCursorBufferSize{}))
+                return false;
+            if (copyTheme(SESSION))
+                return true;
+        } catch (...) {}
+        return rc<FCopy>(g_copy->m_original)(thisptr);
     }
 }
 
@@ -588,13 +729,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     GoneOutput::g_transform   = hookOrSkip("Screenshare::CScreenshareFrame::transform() const", rc<const void*>(&GoneOutput::hkTransform),
                                            "the fix for a new frame of an output that is gone");
-    GoneOutput::g_cursorCopy  = hookOrSkip("Screenshare::CCursorshareSession::copy()", rc<const void*>(&GoneOutput::hkCursorCopy),
-                                           "the fix for a cursor image of an output that is gone");
     GoneOutput::g_cursorFrame = hookOrSkip("CImageCopyCaptureCursorSession::createFrame(Hyprutils::Memory::CSharedPointer<CExtImageCopyCaptureFrameV1>)",
                                            rc<const void*>(&GoneOutput::hkCursorCreateFrame), "the fix for a cursor frame of an output that is gone");
 
+    CursorCapture::g_render = hookOrSkip("Screenshare::CCursorshareSession::render()", rc<const void*>(&CursorCapture::hkRender), "the cursor capture's images");
+    // Without the drawing fix the images stay empty, whatever their constraints.
+    if (CursorCapture::g_render)
+        CursorCapture::g_constraints = hookOrSkip("Screenshare::CCursorshareSession::calculateConstraints()", rc<const void*>(&CursorCapture::hkCalculateConstraints),
+                                                  "the cursor capture's images of client cursors");
+    CursorCapture::g_copy = hookOrSkip("Screenshare::CCursorshareSession::copy()", rc<const void*>(&CursorCapture::hkCopy),
+                                       "the fix for a cursor image of an output that is gone, and copying theme cursors without the GPU");
+
     if (!Protected::g_render && !Protected::g_storeTempFB && !Cursor::g_warpAbsolute && !SoftwareCursor::g_render && !GoneMonitor::g_init && !GoneOutput::g_transform &&
-        !GoneOutput::g_cursorCopy && !GoneOutput::g_cursorFrame)
+        !GoneOutput::g_cursorFrame && !CursorCapture::g_render && !CursorCapture::g_copy)
         throw std::runtime_error("omastation plugin: none of its hooks could be installed");
 
     try {
@@ -605,10 +752,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     Log::logger->log(Log::INFO,
                      "[omastation] loaded for Hyprland build {}: protected windows {}, absolute motion cursor fix {}, RDP frames without the cursor {}, "
-                     "capturing windows of a gone monitor fix {}, capture requests for a gone output fix {}/{}/{} (frame/cursor image/cursor frame)",
+                     "capturing windows of a gone monitor fix {}, capture requests for a gone output fix {}/{}/{} (frame/cursor image/cursor frame), "
+                     "cursor capture images {}/{}/{} (drawn/client cursors/theme cursors copied)",
                      RUNNING, Protected::g_render ? "on" : "off", Cursor::g_warpAbsolute ? "on" : "off", SoftwareCursor::g_render ? "on" : "off",
-                     GoneMonitor::g_init ? "on" : "off", GoneOutput::g_transform ? "on" : "off", GoneOutput::g_cursorCopy ? "on" : "off",
-                     GoneOutput::g_cursorFrame ? "on" : "off");
+                     GoneMonitor::g_init ? "on" : "off", GoneOutput::g_transform ? "on" : "off", CursorCapture::g_copy ? "on" : "off",
+                     GoneOutput::g_cursorFrame ? "on" : "off", CursorCapture::g_render ? "on" : "off", CursorCapture::g_constraints ? "on" : "off",
+                     CursorCapture::g_copy ? "on" : "off");
     std::string description = "protected windows for omastation's capture of its outputs; absolute motion moves the hardware cursor";
     if (SoftwareCursor::g_render)
         description += std::string{"; RDP outputs' frames without the cursor "} + RDP_CURSOR_MARKER;
