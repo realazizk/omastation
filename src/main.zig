@@ -61,6 +61,9 @@ const usage =
     \\  --lock-command CMD     locks the session on disconnect (default omarchy-system-lock)
     \\  --no-headless-lock     with no monitor lit at start (a machine without one), do
     \\                         not lock the session before listening
+    \\  --lock-at-start        lock the session before listening even with a monitor lit:
+    \\                         for a machine that signs in by itself whose monitor nobody
+    \\                         looks at (a virtual one from an EDID file, a dummy plug)
     \\  --helper-socket PATH   root helper fencing the desk (default /run/omastation/helper.sock)
     \\  --require-fence        refuse sessions when the desk cannot be fenced
     \\  --reconnect-grace S    after a connection is lost to the network, keep the remote
@@ -185,6 +188,8 @@ const Options = struct {
     lock_command: []const u8 = "omarchy-system-lock",
     /// No monitor lit at start: lock the session before listening (session/headless.zig).
     headless_lock: bool = true,
+    /// Lock the session before listening whatever is lit.
+    lock_at_start: bool = false,
     helper_socket: [:0]const u8 = "/run/omastation/helper.sock",
     require_fence: bool = false,
     reconnect_grace_s: u32 = omastation.server.conn.default_reconnect_grace_ms / 1000,
@@ -351,9 +356,10 @@ pub fn main(init: std.process.Init) !void {
         // Bindings back on for keyboard names a previous run may have left without them.
         omastation.session.textbinds.resetStale(&ipc, gpa);
         // A machine without a monitor that signed in by itself is locked before anyone can connect.
-        if (o.headless_lock) _ = omastation.session.headless.lockAtStart(&ipc, gpa, .{
+        if (o.headless_lock or o.lock_at_start) _ = omastation.session.headless.lockAtStart(&ipc, gpa, .{
             .lock_command = o.lock_command,
             .status_command = omastation.session.desktop.default_locker_status_command,
+            .always = o.lock_at_start,
         });
         desktop_cfg = .{
             .ipc = ipc,
@@ -492,6 +498,8 @@ fn parseOptions(arena: std.mem.Allocator, args: []const [:0]const u8, first: usi
             o.no_pam = true;
         } else if (std.mem.eql(u8, a, "--no-headless-lock")) {
             o.headless_lock = false;
+        } else if (std.mem.eql(u8, a, "--lock-at-start")) {
+            o.lock_at_start = true;
         } else if (std.mem.eql(u8, a, "--no-hybrid-ex")) {
             o.hybrid_ex = false;
         } else if (std.mem.eql(u8, a, "--insecure-allow-tls")) {
