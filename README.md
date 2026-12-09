@@ -26,9 +26,21 @@ No permission prompts, no second desktop, no unlocked screen glowing at your des
 
 ## Get started
 
+The latest release:
+
 ```sh
-git clone https://github.com/realazizk/omastation
-cd omastation/packaging/omastation && makepkg -si
+yay -S omastation-bin
+```
+
+Or the latest main:
+
+```sh
+yay -S omastation-git
+```
+
+Then:
+
+```sh
 omastation passwd                                        # your Linux login password
 sudo systemctl enable --now omastation-helper@$(id -u)   # fences the desk's input
 systemctl --user enable --now omastation                 # the server
