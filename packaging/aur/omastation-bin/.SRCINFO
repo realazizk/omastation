@@ -32,6 +32,6 @@ pkgbase = omastation-bin
 	options = !strip
 	backup = etc/ufw/applications.d/omastation
 	source = omastation-0.1.0-1-x86_64.pkg.tar.zst::https://github.com/realazizk/omastation/releases/download/v0.1.0/omastation-0.1.0-1-x86_64.pkg.tar.zst
-	sha256sums = SKIP
+	sha256sums = d57e2099e7d9178ac2d71824216758f58f53ad50277da88fb9413a78bf0ae1ce
 
 pkgname = omastation-bin

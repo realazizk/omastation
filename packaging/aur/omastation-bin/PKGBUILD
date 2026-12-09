@@ -22,7 +22,7 @@ options=(!debug !strip)
 install=$pkgname.install
 source=("$_pkgname-$pkgver-$_rel-x86_64.pkg.tar.zst::$url/releases/download/v$pkgver/$_pkgname-$pkgver-$_rel-x86_64.pkg.tar.zst")
 noextract=("$_pkgname-$pkgver-$_rel-x86_64.pkg.tar.zst")
-sha256sums=('SKIP')
+sha256sums=('d57e2099e7d9178ac2d71824216758f58f53ad50277da88fb9413a78bf0ae1ce')
 
 package() {
   bsdtar -xf "$_pkgname-$pkgver-$_rel-x86_64.pkg.tar.zst" -C "$pkgdir" --exclude '.*'
