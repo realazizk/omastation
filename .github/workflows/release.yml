@@ -1,0 +1,110 @@
+# Builds the Arch package and, for a v* tag, publishes it as a GitHub release with SHA256SUMS and
+# signed build provenance. omastation-bin on the AUR installs this package.
+#
+#   Release:   bump .version in build.zig.zon, merge, then git tag v0.1.0 && git push origin v0.1.0
+#   Test run:  Actions > Release > Run workflow (builds and uploads the package, no release)
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  arch:
+    name: Arch Linux package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: archlinux:base-devel
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Install git
+        run: pacman -Syu --noconfirm --needed git
+
+      # Full history: makepkg clones this checkout (packaging/omastation's git+file source).
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        run: |
+          version="$(sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match build.zig.zon's version v$version."
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        working-directory: packaging/omastation
+        run: |
+          deps="$(bash -c 'source PKGBUILD; printf "%s\n" "${depends[@]}" "${makedepends[@]}"')"
+          pacman -S --noconfirm --needed $deps
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          # makepkg clones the checkout's HEAD, which a tag leaves detached.
+          su builder -c "git -C '$GITHUB_WORKSPACE' checkout -B release"
+
+      # makepkg refuses to run as root. x86-64-v3 (AVX2): the runner may have AVX-512.
+      - name: Build
+        working-directory: packaging/omastation
+        run: su builder -c "OMASTATION_CPU=x86_64_v3 makepkg --noconfirm"
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp packaging/omastation/omastation-*.pkg.tar.zst dist/
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-arch
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish release
+    needs: arch
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Install from the AUR with \`omastation-bin\` (this package) or \`omastation-git\` (built from main),
+          or download the package here and run \`sudo pacman -U\` on it. It needs an x86-64-v3 (AVX2) CPU.
+
+          Built by GitHub Actions from this tag. Check it with \`sha256sum -c SHA256SUMS\`, or verify its
+          build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "omastation $GITHUB_REF_NAME" \
+            --notes-file notes.md

@@ -1,18 +1,22 @@
 pkgname=omastation
-pkgver=0.0.1
+pkgver=0.1.0
 pkgrel=1
 pkgdesc="RDP server for your Hyprland desktop"
+url="https://github.com/realazizk/omastation"
 arch=(x86_64)
 license=(MIT)
 # gcc, pkgconf, binutils: the Hyprland plugin is rebuilt after every Hyprland update.
 depends=(binutils fuse3 gcc gsm hyprland jq libfdk-aac libpipewire libva libxkbcommon mesa openssl opus pam pkgconf vulkan-icd-loader)
 # openh264: its headers; the library is loaded at run time when installed.
-makedepends=(git mise openh264 vulkan-headers)
+makedepends=(git openh264 vulkan-headers 'zig>=0.17' 'zig<0.18')
 # Not stripped: a panic's trace needs the binary's DWARF.
 options=(!debug !strip)
 optdepends=('openh264: H.264 in software without a VA-API GPU (NVIDIA, virtual machines)'
             'pipewire: audio to the client, the client microphone as a source (with wireplumber)'
             'ufw: firewall profile for port 3389 (TCP and UDP)')
+# Rebuilds the plugin for the Hyprland on the machine it is installed on.
+backup=(etc/ufw/applications.d/omastation)
+install=omastation.install
 source=("omastation::git+file://${startdir%/packaging/omastation}"
         omastation.service
         omastation-helper@.service
@@ -37,8 +41,9 @@ pkgver() {
 # Zig builds for the build machine's exact CPU by default, so a package built on one machine
 # died with SIGILL on another (an Intel desk's GFNI on a Ryzen mini PC). Build for the x86-64
 # level glibc's loader says this machine has instead, at most v3 (AVX2): a package built on an
-# AVX-512 machine still runs on any v3 one.
+# AVX-512 machine still runs on any v3 one. OMASTATION_CPU overrides it (the release build).
 _cpu_level() {
+  [ -n "${OMASTATION_CPU:-}" ] && { echo "$OMASTATION_CPU"; return; }
   case $(/usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null) in
     *"x86-64-v3 (supported"*) echo x86_64_v3 ;;
     *"x86-64-v2 (supported"*) echo x86_64_v2 ;;
@@ -48,12 +53,7 @@ _cpu_level() {
 
 build() {
   cd omastation
-  # Zig 0.17 (Arch's zig is older): installed by mise into the build directory.
-  export MISE_DATA_DIR="$srcdir/mise" MISE_CACHE_DIR="$srcdir/mise-cache"
-  (cd / && mise install -q zig@0.17.0)
-  local zig
-  zig=$(cd / && mise where zig@0.17.0)/zig
-  ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-global-cache" "$zig" build -Doptimize=ReleaseSafe -Dcpu="$(_cpu_level)"
+  ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-global-cache" zig build -Doptimize=ReleaseSafe -Dcpu="$(_cpu_level)"
   sh plugin/build.sh plugin "$srcdir/omastation-plugin.so"
 }
 

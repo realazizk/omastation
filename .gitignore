@@ -4,3 +4,7 @@ packaging/omastation/omastation/
 packaging/omastation/src/
 packaging/omastation/pkg/
 packaging/omastation/*.pkg.tar.zst
+packaging/aur/*/src/
+packaging/aur/*/pkg/
+packaging/aur/*/omastation/
+packaging/aur/*/*.pkg.tar.zst
