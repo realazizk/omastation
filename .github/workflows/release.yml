@@ -1,12 +1,18 @@
-# Builds the Arch package and, for a v* tag, publishes it as a GitHub release with SHA256SUMS and
-# signed build provenance. omastation-bin on the AUR installs this package.
+# Releases a new version on its own: when main's build.zig.zon has a version with no v<version>
+# tag yet, this builds the Arch package, publishes it as a GitHub release (creating the tag) with
+# SHA256SUMS and signed build provenance, and updates omastation-bin and omastation-git on the AUR.
 #
-#   Release:   bump .version in build.zig.zon, merge, then git tag v0.1.0 && git push origin v0.1.0
+#   Release:   bump .version in build.zig.zon and merge it to main
 #   Test run:  Actions > Release > Run workflow (builds and uploads the package, no release)
+#
+# The AUR step needs the repository secret AUR_SSH_PRIVATE_KEY: a key added to the AUR account
+# that maintains both packages. Without it the release still goes out and the step is skipped.
 name: Release
 
 on:
   push:
+    branches: [main]
+    paths: [build.zig.zon]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -14,17 +20,47 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Read version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match build.zig.zon's version v$version."
+            exit 1
+          fi
+          # A release for every version without one: a tag push, or a version bump on main.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+             gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "No release: v$version is out already or this is a test run."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "Releasing v$version."
+          fi
+
   arch:
     name: Arch Linux package
+    needs: version
+    if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container: archlinux:base-devel
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Install git
         run: pacman -Syu --noconfirm --needed git
@@ -34,20 +70,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Read version
-        id: version
-        run: |
-          version="$(sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon)"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match build.zig.zon's version v$version."
-            exit 1
-          fi
-
       - name: Install build dependencies
         working-directory: packaging/omastation
         run: |
           deps="$(bash -c 'source PKGBUILD; printf "%s\n" "${depends[@]}" "${makedepends[@]}"')"
+          # shellcheck disable=SC2086 # one word per package
           pacman -S --noconfirm --needed $deps
           useradd -m builder
           chown -R builder: "$GITHUB_WORKSPACE"
@@ -74,13 +101,15 @@ jobs:
 
   release:
     name: Publish release
-    needs: arch
-    if: github.ref_type == 'tag'
+    needs: [version, arch]
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -89,22 +118,69 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
+      # Creates the tag at this commit when it does not exist yet.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<EOF
-          Install from the AUR with \`omastation-bin\` (this package) or \`omastation-git\` (built from main),
-          or download the package here and run \`sudo pacman -U\` on it. It needs an x86-64-v3 (AVX2) CPU.
+          Install it from the AUR with \`yay -S omastation-bin\` (this package) or \`yay -S omastation-git\`
+          (built from main). It needs an x86-64-v3 (AVX2) CPU.
 
           Built by GitHub Actions from this tag. Check it with \`sha256sum -c SHA256SUMS\`, or verify its
           build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "v$VERSION" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "omastation $GITHUB_REF_NAME" \
+            --target "$GITHUB_SHA" \
+            --title "omastation v$VERSION" \
             --notes-file notes.md
+
+  aur:
+    name: Update the AUR
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Check for the AUR key
+        id: key
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::warning::No AUR_SSH_PRIVATE_KEY secret: the AUR packages were not updated."
+            echo "have=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install tools
+        if: steps.key.outputs.have == 'true'
+        run: pacman -Syu --noconfirm --needed git openssh pacman-contrib
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.key.outputs.have == 'true'
+
+      # The AUR's published host key (https://wiki.archlinux.org/title/AUR_submission_guidelines).
+      - name: Set up the builder and its AUR key
+        if: steps.key.outputs.have == 'true'
+        run: |
+          useradd -m builder
+          install -d -m700 -o builder /home/builder/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builder/.ssh/aur
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > /home/builder/.ssh/known_hosts
+          printf 'Host aur.archlinux.org\n  User aur\n  IdentityFile ~/.ssh/aur\n  IdentitiesOnly yes\n' > /home/builder/.ssh/config
+          chown -R builder: /home/builder/.ssh "$GITHUB_WORKSPACE"
+          chmod 600 /home/builder/.ssh/*
+          su builder -c 'git config --global user.name "github-actions[bot]" && git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"'
+
+      - name: Publish omastation-bin and omastation-git
+        if: steps.key.outputs.have == 'true'
+        run: |
+          su builder -c "packaging/aur/publish.sh omastation-bin '$VERSION'"
+          su builder -c "packaging/aur/publish.sh omastation-git"
