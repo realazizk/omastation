@@ -332,13 +332,19 @@ pub fn main(init: std.process.Init) !void {
             null;
         // Omarchy's per-monitor workspace blocks, as its paths.lua finds them, and the command
         // that gives them back while the RDP outputs have them.
-        const state_home: ?[]const u8 = if (init.environ_map.get("XDG_STATE_HOME")) |x| (if (x.len > 0) x else null) else null;
-        const omarchy_blocks: ?[:0]const u8 = if (state_home) |x|
-            try std.mem.concatWithSentinel(arena, u8, &.{ x, omastation.session.wsblocks.state_file }, 0)
+        const state_base: ?[]const u8 = if (init.environ_map.get("XDG_STATE_HOME")) |x|
+            (if (x.len > 0) x else null)
         else if (init.environ_map.get("HOME")) |home|
-            try std.mem.concatWithSentinel(arena, u8, &.{ home, "/.local/state", omastation.session.wsblocks.state_file }, 0)
+            try std.mem.concat(arena, u8, &.{ home, "/.local/state" })
         else
             null;
+        const omarchy_blocks: []const [:0]const u8 = if (state_base) |base| blk: {
+            const paths = try arena.alloc([:0]const u8, omastation.session.wsblocks.state_files.len);
+            for (omastation.session.wsblocks.state_files, paths) |rel, *p| {
+                p.* = try std.mem.concatWithSentinel(arena, u8, &.{ base, rel }, 0);
+            }
+            break :blk paths;
+        } else &.{};
         const blocks_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
             try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/omarchy-blocks" }, 0)
         else
@@ -371,7 +377,7 @@ pub fn main(init: std.process.Init) !void {
             .alt_drag = o.alt_drag,
             .binds_state_path = binds_state,
             .console_state_path = console_state,
-            .omarchy_blocks_path = omarchy_blocks,
+            .omarchy_blocks_paths = omarchy_blocks,
             .blocks_state_path = blocks_state,
             .capture_backend = o.capture_backend,
             .cursor = o.cursor,

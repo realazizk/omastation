@@ -52,6 +52,7 @@ pub const Mode = enum {
 /// One binding as `j/binds` lists it.
 pub const Bind = struct {
     modmask: u32 = 0,
+    mouse: bool = false,
     submap: []const u8 = "",
     key: []const u8 = "",
     dispatcher: []const u8 = "",
@@ -62,6 +63,7 @@ pub const Bind = struct {
 pub fn parseBinds(arena: std.mem.Allocator, json: []const u8) hypr.Error![]Bind {
     const J = struct {
         modmask: hypr.JsonNum(u32) = .{ .v = 0 },
+        mouse: bool = false,
         submap: hypr.JsonStr = .{},
         key: hypr.JsonStr = .{},
         dispatcher: hypr.JsonStr = .{},
@@ -70,7 +72,7 @@ pub fn parseBinds(arena: std.mem.Allocator, json: []const u8) hypr.Error![]Bind 
     };
     const parsed = std.json.parseFromSliceLeaky([]J, arena, json, .{ .ignore_unknown_fields = true }) catch return error.BadResponse;
     const out = arena.alloc(Bind, parsed.len) catch return error.BadResponse;
-    for (parsed, out) |j, *o| o.* = .{ .modmask = j.modmask.v, .submap = j.submap.s, .key = j.key.s, .dispatcher = j.dispatcher.s, .arg = j.arg.s, .description = j.description.s };
+    for (parsed, out) |j, *o| o.* = .{ .modmask = j.modmask.v, .mouse = j.mouse, .submap = j.submap.s, .key = j.key.s, .dispatcher = j.dispatcher.s, .arg = j.arg.s, .description = j.description.s };
     return out;
 }
 
@@ -78,6 +80,7 @@ pub fn parseBinds(arena: std.mem.Allocator, json: []const u8) hypr.Error![]Bind 
 pub const Twin = struct {
     keys: []const u8,
     ref: u32,
+    mouse: bool = false,
 };
 
 fn mouseButton(key: []const u8) ?u32 {
@@ -97,13 +100,21 @@ pub fn keyString(buf: []u8, modmask: u32, button: u32) error{NoSpaceLeft}![]cons
     return buf[0 .. n + s.len];
 }
 
+/// Hyprland 0.56 reports Lua bindings as `"__lua"`; 0.57 reports `tostring(handler)`
+/// (`"HL.Dispatcher(drag)"`, `"function: 0x..."`) with the registry reference still in `arg`.
+fn isLuaDispatcher(dispatcher: []const u8) bool {
+    return std.mem.eql(u8, dispatcher, "__lua") or
+        std.mem.startsWith(u8, dispatcher, "HL.Dispatcher(") or
+        std.mem.startsWith(u8, dispatcher, "function:");
+}
+
 /// One twin per SUPER (non-ALT) mouse binding with a Lua handler, unless already bound.
 pub fn plan(arena: std.mem.Allocator, binds: []const Bind) error{OutOfMemory}![]Twin {
     var out: std.ArrayList(Twin) = .empty;
     for (binds) |b| {
         if (b.modmask & mod_super == 0 or b.modmask & mod_alt != 0) continue;
         const button = mouseButton(b.key) orelse continue;
-        if (!std.mem.eql(u8, b.dispatcher, "__lua")) continue;
+        if (!isLuaDispatcher(b.dispatcher)) continue;
         const ref = std.fmt.parseInt(u32, b.arg, 10) catch continue;
         const want = (b.modmask & ~mod_super) | mod_alt;
         const taken = for (binds) |o| {
@@ -116,7 +127,7 @@ pub fn plan(arena: std.mem.Allocator, binds: []const Bind) error{OutOfMemory}![]
             if (std.mem.eql(u8, t.keys, keys)) break true;
         } else false;
         if (dup) continue;
-        try out.append(arena, .{ .keys = try arena.dupe(u8, keys), .ref = ref });
+        try out.append(arena, .{ .keys = try arena.dupe(u8, keys), .ref = ref, .mouse = b.mouse });
     }
     return out.items;
 }
@@ -127,8 +138,15 @@ pub const description = "omastation: Option + drag (macOS client)";
 pub fn formatBind(buf: []u8, t: Twin) error{NoSpaceLeft}![]const u8 {
     var q: [128]u8 = undefined;
     var dq: [96]u8 = undefined;
+    const keys = try hypr.luaString(&q, t.keys);
+    const desc = try hypr.luaString(&dq, description);
+    if (t.mouse) {
+        return std.fmt.bufPrint(buf, "eval local f = debug.getregistry()[{d}]; if type(f) == \"function\" then hl.bind({s}, f, {{ description = {s}, mouse = true }}) end", .{
+            t.ref, keys, desc,
+        });
+    }
     return std.fmt.bufPrint(buf, "eval local f = debug.getregistry()[{d}]; if type(f) == \"function\" then hl.bind({s}, f, {{ description = {s} }}) end", .{
-        t.ref, try hypr.luaString(&q, t.keys), try hypr.luaString(&dq, description),
+        t.ref, keys, desc,
     });
 }
 
@@ -201,6 +219,38 @@ test "plan adds twins only for SUPER mouse bindings, keeping other modifiers" {
     try std.testing.expectEqualStrings("ALT + mouse:272", twins[0].keys);
     try std.testing.expectEqual(197, twins[0].ref);
     try std.testing.expectEqualStrings("SHIFT + ALT + mouse:274", twins[1].keys);
+}
+
+test "plan and formatBind handle Hyprland 0.57 dispatchers and mouse flag" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const binds = try parseBinds(arena.allocator(),
+        \\[{"modmask":64,"mouse":true,"key":"mouse:272","dispatcher":"HL.Dispatcher(drag)","arg":"294"},
+        \\ {"modmask":64,"mouse":true,"key":"mouse:273","dispatcher":"HL.Dispatcher(resize)","arg":"297"},
+        \\ {"modmask":65,"mouse":false,"key":"mouse:274","dispatcher":"function: 0x5592b863ced0","arg":"301"},
+        \\ {"modmask":64,"mouse":true,"key":"mouse:275","dispatcher":"movewindow","arg":""}]
+    );
+    const twins = try plan(arena.allocator(), binds);
+    try std.testing.expectEqual(3, twins.len);
+    try std.testing.expectEqualStrings("ALT + mouse:272", twins[0].keys);
+    try std.testing.expectEqual(294, twins[0].ref);
+    try std.testing.expect(twins[0].mouse);
+    try std.testing.expectEqualStrings("ALT + mouse:273", twins[1].keys);
+    try std.testing.expectEqual(297, twins[1].ref);
+    try std.testing.expect(twins[1].mouse);
+    try std.testing.expectEqualStrings("SHIFT + ALT + mouse:274", twins[2].keys);
+    try std.testing.expectEqual(301, twins[2].ref);
+    try std.testing.expect(!twins[2].mouse);
+
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "eval local f = debug.getregistry()[294]; if type(f) == \"function\" then hl.bind(\"ALT + mouse:272\", f, { description = \"omastation: Option + drag (macOS client)\", mouse = true }) end",
+        try formatBind(&buf, twins[0]),
+    );
+    try std.testing.expectEqualStrings(
+        "eval local f = debug.getregistry()[301]; if type(f) == \"function\" then hl.bind(\"SHIFT + ALT + mouse:274\", f, { description = \"omastation: Option + drag (macOS client)\" }) end",
+        try formatBind(&buf, twins[2]),
+    );
 }
 
 test "lazy command: press and release together, nothing in between" {
