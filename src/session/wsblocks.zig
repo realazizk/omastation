@@ -26,7 +26,11 @@ pub const Row = struct {
 };
 
 /// Under $XDG_STATE_HOME (else ~/.local/state), as Omarchy's paths.lua and the bar have it.
-pub const state_file = "/omarchy/monitor-workspaces";
+/// Omarchy 4.6.1 moved it from /omarchy/monitor-workspaces to /omarchy/monitors/workspaces.
+pub const state_files = [_][]const u8{
+    "/omarchy/monitors/workspaces",
+    "/omarchy/monitor-workspaces",
+};
 
 /// Read as the module does (`^(%d+)\t([^\t]*)\t(.+)$`); lines that do not match are skipped.
 pub fn parse(arena: std.mem.Allocator, text: []const u8) ![]Row {

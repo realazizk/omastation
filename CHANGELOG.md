@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Fixed: Omarchy 4.6.1's moved workspace blocks state file (`~/.local/state/omarchy/monitors/workspaces`, with fallback to `~/.local/state/omarchy/monitor-workspaces`)
+- Fixed: Option + drag mouse bindings for macOS clients on Hyprland 0.57.2 (`HL.Dispatcher(...)` / `function:...` and `mouse = true`)
+- Packaging: remind to restart `omastation.service` (and `omastation-helper`) after an upgrade
+
 ## 0.1.0
 
 The first release, published on the AUR as `omastation-bin` and `omastation-git`.

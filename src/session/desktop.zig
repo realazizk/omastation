@@ -65,8 +65,8 @@ pub const Options = struct {
     binds_state_path: ?[:0]const u8 = null,
     /// Console restore plan while remote, for omastation-recover after a crash; null: none.
     console_state_path: ?[:0]const u8 = null,
-    /// Omarchy's per-monitor workspace blocks (wsblocks.zig); null: left alone.
-    omarchy_blocks_path: ?[:0]const u8 = null,
+    /// Omarchy's per-monitor workspace blocks (wsblocks.zig), tried in order; empty: left alone.
+    omarchy_blocks_paths: []const [:0]const u8 = &.{},
     /// The command giving those blocks back, while taken: for omastation-recover after a crash,
     /// and for the next session if this one never gave them back.
     blocks_state_path: ?[:0]const u8 = null,
@@ -388,7 +388,7 @@ pub const Desktop = struct {
         // Omarchy as an output comes (floating windows would stay where they were), and before
         // the desk goes dark.
         const take = d.planBlocks();
-        const with_omarchy = if (d.opts.omarchy_blocks_path != null)
+        const with_omarchy = if (d.opts.omarchy_blocks_paths.len > 0)
             try console.withOmarchy(arena, outputs_steps, take, .darken, wsblocks.hold_command, wsblocks.release_command)
         else
             outputs_steps;
@@ -777,7 +777,7 @@ pub const Desktop = struct {
             try console.planRestoreOutputs(a, d.monitors, d.workspaces, console.rdpOutputNames(a, &d.plan) catch &.{console.rdp_output_name})
         else
             try console.planRestore(a, d.monitors, d.workspaces);
-        const all = if (d.opts.omarchy_blocks_path == null) steps else blk: {
+        const all = if (d.opts.omarchy_blocks_paths.len == 0) steps else blk: {
             // Once the workspaces are back on the desk, before Omarchy reconciles and the monitors
             // show their workspaces: it then finds every workspace on the monitor whose block it is in.
             const give: ?[]const u8 = if (d.blocks.len > 0) try wsblocks.formatCommand(a, d.blocks, .give) else null;
@@ -792,10 +792,12 @@ pub const Desktop = struct {
     /// command that does it; null when there is nothing to take.
     fn planBlocks(d: *Desktop) ?[]const u8 {
         d.blocks = &.{};
-        const path = d.opts.omarchy_blocks_path orelse return null;
+        if (d.opts.omarchy_blocks_paths.len == 0) return null;
         const a = d.arena.allocator();
         // Missing: no Omarchy, or one without per-monitor workspaces.
-        const text = readSmallFile(a, path, 64 * 1024) orelse return null;
+        const text = for (d.opts.omarchy_blocks_paths) |path| {
+            if (readSmallFile(a, path, 64 * 1024)) |t| break t;
+        } else return null;
         const rows = wsblocks.parse(a, text) catch return null;
         const stand = console.standIns(a, d.monitors, &d.plan) catch return null;
         var pairs: std.ArrayList(wsblocks.Pair) = .empty;
@@ -2138,7 +2140,7 @@ pub const Desktop = struct {
             const current = try hypr.monitors(&d.ipc, a);
             const wss: []const hypr.WorkspaceState = hypr.workspaces(&d.ipc, a) catch &.{};
             const moves = console.planRelayout(a, &plan, current, wss) catch |err| return planError(err);
-            if (d.opts.omarchy_blocks_path == null) break :blk moves;
+            if (d.opts.omarchy_blocks_paths.len == 0) break :blk moves;
             // Their workspaces on RDP-1 by then, as with leaving.
             break :blk try console.withOmarchy(a, moves, d.vanishingBlocks(a, &plan), .remove_output, wsblocks.hold_command, wsblocks.release_command);
         } else &.{};
