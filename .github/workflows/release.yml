@@ -55,12 +55,16 @@ jobs:
           fi
 
   arch:
-    name: Arch Linux package
+    name: Arch Linux package (${{ matrix.cpu }})
     needs: version
     if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86_64, x86_64_v2, x86_64_v3, x86_64_v4]
     steps:
       - name: Install git
         run: pacman -Syu --noconfirm --needed git
@@ -81,20 +85,26 @@ jobs:
           # makepkg clones the checkout's HEAD, which a tag leaves detached.
           su builder -c "git -C '$GITHUB_WORKSPACE' checkout -B release"
 
-      # makepkg refuses to run as root. x86-64-v3 (AVX2): the runner may have AVX-512.
-      - name: Build
+      # makepkg refuses to run as root. Build one package per x86-64 microarchitecture level;
+      # omastation-bin picks the highest level the target CPU supports at install time.
+      - name: Build (${{ matrix.cpu }})
         working-directory: packaging/omastation
-        run: su builder -c "OMASTATION_CPU=x86_64_v3 makepkg --noconfirm"
+        run: su builder -c "OMASTATION_CPU=${{ matrix.cpu }} makepkg --noconfirm"
 
       - name: Collect
+        env:
+          CPU: ${{ matrix.cpu }}
         run: |
           mkdir -p dist
-          cp packaging/omastation/omastation-*.pkg.tar.zst dist/
+          for f in packaging/omastation/omastation-*-x86_64.pkg.tar.zst; do
+            base="$(basename "$f")"
+            cp "$f" "dist/${base%-x86_64.pkg.tar.zst}-${CPU}.pkg.tar.zst"
+          done
           ls -l dist
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-arch
+          name: release-arch-${{ matrix.cpu }}
           path: dist/*
           if-no-files-found: error
           compression-level: 0
@@ -128,8 +138,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<EOF
-          Install it from the AUR with \`yay -S omastation-bin\` (this package) or \`yay -S omastation-git\`
-          (built from main). It needs an x86-64-v3 (AVX2) CPU.
+          Install it from the AUR with \`yay -S omastation-bin\` (picks the highest x86-64 level your
+          CPU supports: \`x86_64\`, \`x86_64_v2\`, \`x86_64_v3\`, or \`x86_64_v4\`) or \`yay -S omastation-git\`
+          (built from main).
 
           Built by GitHub Actions from this tag. Check it with \`sha256sum -c SHA256SUMS\`, or verify its
           build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
@@ -172,15 +183,24 @@ jobs:
         run: |
           useradd -m builder
           install -d -m700 -o builder /home/builder/.ssh
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builder/.ssh/aur
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > /home/builder/.ssh/aur
           echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > /home/builder/.ssh/known_hosts
-          printf 'Host aur.archlinux.org\n  User aur\n  IdentityFile ~/.ssh/aur\n  IdentitiesOnly yes\n' > /home/builder/.ssh/config
+          printf 'Host aur.archlinux.org\n  User aur\n  IdentityFile /home/builder/.ssh/aur\n  UserKnownHostsFile /home/builder/.ssh/known_hosts\n  IdentitiesOnly yes\n' > /home/builder/.ssh/config
           chown -R builder: /home/builder/.ssh "$GITHUB_WORKSPACE"
           chmod 600 /home/builder/.ssh/*
-          su builder -c 'git config --global user.name "github-actions[bot]" && git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"'
+          if ! ssh-keygen -y -P "" -f /home/builder/.ssh/aur >/dev/null 2>&1; then
+            echo "::error::AUR_SSH_PRIVATE_KEY is invalid or encrypted with a passphrase (use an unencrypted deploy key for CI)."
+            exit 1
+          fi
+          echo "AUR key fingerprint: $(ssh-keygen -lf /home/builder/.ssh/aur)"
+          if ! su builder -c 'HOME=/home/builder ssh -o BatchMode=yes aur@aur.archlinux.org help >/dev/null'; then
+            echo "::error::AUR rejected AUR_SSH_PRIVATE_KEY (add its public key to your AUR account)."
+            exit 1
+          fi
+          su builder -c 'HOME=/home/builder git config --global user.name "github-actions[bot]" && HOME=/home/builder git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"'
 
       - name: Publish omastation-bin and omastation-git
         if: steps.key.outputs.have == 'true'
         run: |
-          su builder -c "packaging/aur/publish.sh omastation-bin '$VERSION'"
-          su builder -c "packaging/aur/publish.sh omastation-git"
+          su builder -c "HOME=/home/builder packaging/aur/publish.sh omastation-bin '$VERSION'"
+          su builder -c "HOME=/home/builder packaging/aur/publish.sh omastation-git"

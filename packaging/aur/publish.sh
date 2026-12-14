@@ -11,8 +11,8 @@ dir=$here/$pkg
 [ -f "$dir/PKGBUILD" ] || { echo "no $dir/PKGBUILD" >&2; exit 1; }
 version=${2:-$(sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' "$root/build.zig.zon")}
 
-# The install script is shared with packaging/omastation (omastation-bin's adds a CPU check).
-[ "$pkg" = omastation-git ] && cp "$root/packaging/omastation/omastation.install" "$dir/omastation-git.install"
+# The install script is shared with packaging/omastation.
+cp "$root/packaging/omastation/omastation.install" "$dir/$pkg.install"
 
 if [ "$pkg" = omastation-bin ]; then
 	old=$(sed -n 's/^pkgver=//p' "$dir/PKGBUILD")

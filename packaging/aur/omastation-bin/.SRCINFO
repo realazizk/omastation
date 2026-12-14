@@ -28,10 +28,19 @@ pkgbase = omastation-bin
 	provides = omastation=0.1.0
 	conflicts = omastation
 	noextract = omastation-0.1.0-1-x86_64.pkg.tar.zst
+	noextract = omastation-0.1.0-1-x86_64_v2.pkg.tar.zst
+	noextract = omastation-0.1.0-1-x86_64_v3.pkg.tar.zst
+	noextract = omastation-0.1.0-1-x86_64_v4.pkg.tar.zst
 	options = !debug
 	options = !strip
 	backup = etc/ufw/applications.d/omastation
 	source = omastation-0.1.0-1-x86_64.pkg.tar.zst::https://github.com/realazizk/omastation/releases/download/v0.1.0/omastation-0.1.0-1-x86_64.pkg.tar.zst
-	sha256sums = d57e2099e7d9178ac2d71824216758f58f53ad50277da88fb9413a78bf0ae1ce
+	source = omastation-0.1.0-1-x86_64_v2.pkg.tar.zst::https://github.com/realazizk/omastation/releases/download/v0.1.0/omastation-0.1.0-1-x86_64_v2.pkg.tar.zst
+	source = omastation-0.1.0-1-x86_64_v3.pkg.tar.zst::https://github.com/realazizk/omastation/releases/download/v0.1.0/omastation-0.1.0-1-x86_64_v3.pkg.tar.zst
+	source = omastation-0.1.0-1-x86_64_v4.pkg.tar.zst::https://github.com/realazizk/omastation/releases/download/v0.1.0/omastation-0.1.0-1-x86_64_v4.pkg.tar.zst
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
 
 pkgname = omastation-bin

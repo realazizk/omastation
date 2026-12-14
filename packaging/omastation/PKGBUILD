@@ -1,5 +1,5 @@
 pkgname=omastation
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="RDP server for your Hyprland desktop"
 url="https://github.com/realazizk/omastation"
@@ -44,7 +44,7 @@ pkgver() {
 # AVX-512 machine still runs on any v3 one. OMASTATION_CPU overrides it (the release build).
 _cpu_level() {
   [ -n "${OMASTATION_CPU:-}" ] && { echo "$OMASTATION_CPU"; return; }
-  case $(/usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null) in
+  case $(LC_ALL=C /usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null) in
     *"x86-64-v3 (supported"*) echo x86_64_v3 ;;
     *"x86-64-v2 (supported"*) echo x86_64_v2 ;;
     *) echo x86_64 ;;
