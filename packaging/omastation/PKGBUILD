@@ -1,5 +1,5 @@
 pkgname=omastation
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="RDP server for your Hyprland desktop"
 url="https://github.com/realazizk/omastation"

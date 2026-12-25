@@ -169,7 +169,7 @@ fn bringUpFallback(ipc: *const hypr.Ipc, gpa: std.mem.Allocator) void {
 /// `show_on_fallback_command` (a step of omastation-recover's plan too).
 pub const remember_shown_command = "eval local m = hl.get_monitor(\"RDP-1\") local w = m and m.active_workspace " ++
     "omastation_shown = nil " ++
-    "if w and not w.special then omastation_shown = w.id > 0 and tostring(w.id) or (\"name:\" .. w.name) end";
+    "if w and not w.special then omastation_shown = (w.id and w.id > 0) and tostring(w.id) or (\"name:\" .. w.name) end";
 
 /// The step after them: FALLBACK shows that workspace, moved over (with no monitor, it would not
 /// be focused) or recreated if it went. It runs in Hyprland on a timer, 50 ms on and then every
@@ -191,7 +191,7 @@ pub const show_on_fallback_command = "eval local sel = omastation_shown omastati
     "if w and not (w.monitor and w.monitor.name == \"FALLBACK\") then " ++
     "local floats = {} " ++
     "for _, c in ipairs(hl.get_windows()) do " ++
-    "if c.floating and c.workspace and c.workspace.id == w.id then floats[#floats + 1] = { a = c.address, x = c.at.x, y = c.at.y } end " ++
+    "if c.floating and c.workspace and ((w.id and c.workspace.id == w.id) or (not w.id and c.workspace.name == w.name)) then floats[#floats + 1] = { a = c.address, x = c.at.x, y = c.at.y } end " ++
     "end " ++
     "pcall(hl.dispatch, hl.dsp.workspace.move({ workspace = sel, monitor = \"FALLBACK\" })) " ++
     "for _, f in ipairs(floats) do pcall(hl.dispatch, hl.dsp.window.move({ x = f.x, y = f.y, window = \"address:\" .. f.a })) end " ++

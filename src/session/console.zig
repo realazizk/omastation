@@ -139,8 +139,9 @@ fn rdpX(monitors: []const hypr.MonitorState) i32 {
         if (!isPhysical(m) or (m.disabled and !all_lit)) continue;
         const rotated = m.transform % 2 == 1;
         const px: f64 = @floatFromInt(if (rotated) m.height else m.width);
-        const logical: i32 = @intFromFloat(@ceil(px / m.scale));
-        x = @max(x, m.x + logical);
+        const scale = if (std.math.isFinite(m.scale) and m.scale > 0) m.scale else 1;
+        const logical: i32 = @intFromFloat(@min(@ceil(px / scale), @as(f64, @floatFromInt(std.math.maxInt(i32)))));
+        x = @max(x, m.x +| logical);
     }
     return x;
 }
@@ -975,4 +976,12 @@ test "settle: still checking when the wait ends gives up (the desk stays dark)" 
     try std.testing.expectEqual(Settle.Verdict.gave_up, s.next(Settle.max_ms, true, .checking));
     var t = Settle{ .started_ms = 0, .keys_ms = 0, .delivered = true };
     try std.testing.expectEqual(Settle.Verdict.unlocked, t.next(Settle.max_ms + 100, false, .checking));
+}
+
+test "rdpBaseX guards non-positive and non-finite monitor scales" {
+    const mons = [_]hypr.MonitorState{
+        .{ .name = "DP-1", .width = 1920, .height = 1080, .refresh = 60, .x = 0, .y = 0, .scale = 0, .transform = 0, .disabled = false, .workspace = "1" },
+        .{ .name = "DP-2", .width = 1280, .height = 720, .refresh = 60, .x = 1920, .y = 0, .scale = std.math.nan(f64), .transform = 0, .disabled = false, .workspace = "2" },
+    };
+    try std.testing.expectEqual(@as(i32, 3200), rdpBaseX(&mons));
 }

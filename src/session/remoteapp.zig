@@ -718,19 +718,35 @@ pub const RemoteApp = struct {
     }
 
     /// Back to its workspace if a remote output shows it, else its output's active one.
-    fn unminimize(ra: *RemoteApp, w: *const Window) bool {
-        var sel_buf: [300]u8 = undefined;
-        const target: []const u8 = blk: {
-            if (ra.minimized_from.get(w.address)) |from| {
-                for (ra.tracker.outputs) |p| {
+    fn unminimizeTarget(buf: []u8, outputs: []const toplevels.Placed, w_output: usize, from_opt: ?[]const u8) ?[]const u8 {
+        if (from_opt) |from| {
+            for (outputs) |p| {
+                if (p.monitor.workspace.len > 0) {
                     var b2: [300]u8 = undefined;
-                    const s = hypr.workspaceSelector(&b2, .{ .id = p.monitor.workspace_id, .name = p.monitor.workspace, .monitor = "" }) catch continue;
-                    if (std.mem.eql(u8, s, from)) break :blk from;
+                    if (hypr.workspaceSelector(&b2, .{ .id = p.monitor.workspace_id, .name = p.monitor.workspace, .monitor = "" })) |s| {
+                        if (std.mem.eql(u8, s, from)) return from;
+                    } else |_| {}
+                }
+                if (p.monitor.special_workspace.len > 0) {
+                    var b2: [300]u8 = undefined;
+                    if (hypr.workspaceSelector(&b2, .{ .id = p.monitor.special_workspace_id, .name = p.monitor.special_workspace, .monitor = "" })) |s| {
+                        if (std.mem.eql(u8, s, from)) return from;
+                    } else |_| {}
                 }
             }
-            const p = ra.tracker.output(w.output) orelse (if (ra.tracker.outputs.len > 0) ra.tracker.outputs[0] else return false);
-            break :blk hypr.workspaceSelector(&sel_buf, .{ .id = p.monitor.workspace_id, .name = p.monitor.workspace, .monitor = "" }) catch return false;
+        }
+        const p = blk: {
+            for (outputs) |o| if (o.index == w_output) break :blk o;
+            if (outputs.len > 0) break :blk outputs[0];
+            return null;
         };
+        if (p.monitor.workspace.len == 0) return null;
+        return hypr.workspaceSelector(buf, .{ .id = p.monitor.workspace_id, .name = p.monitor.workspace, .monitor = "" }) catch null;
+    }
+
+    fn unminimize(ra: *RemoteApp, w: *const Window) bool {
+        var sel_buf: [300]u8 = undefined;
+        const target = unminimizeTarget(&sel_buf, ra.tracker.outputs, w.output, ra.minimized_from.get(w.address)) orelse return false;
         var buf: [1024]u8 = undefined;
         if (!ra.run(hypr.formatMoveWindowToWorkspace(&buf, w.address, target) catch return false)) return false;
         if (ra.minimized_from.fetchRemove(w.address)) |kv| ra.gpa.free(kv.value);
@@ -1022,4 +1038,32 @@ test "UTF-16 titles are cut whole and invalid UTF-8 becomes U+FFFD" {
     try std.testing.expectEqualStrings("b c", w[1]);
     try std.testing.expectEqualStrings("d\"e", w[2]);
     try std.testing.expectEqualStrings("\\\\f g", w[3]);
+}
+
+test "unminimize returns to an open special or named workspace and skips empty workspaces" {
+    var buf: [300]u8 = undefined;
+    const placed = [_]toplevels.Placed{.{
+        .output = .{ .name = "RDP-1" },
+        .index = 0,
+        .monitor = .{
+            .name = "RDP-1",
+            .width = 1920,
+            .height = 1080,
+            .refresh = 60,
+            .x = 0,
+            .y = 0,
+            .scale = 1,
+            .transform = 0,
+            .disabled = false,
+            .workspace = "custom",
+            .workspace_id = 0,
+            .special_workspace = "special:magic",
+            .special_workspace_id = 0,
+        },
+    }};
+    try std.testing.expectEqualStrings("special:magic", RemoteApp.unminimizeTarget(&buf, &placed, 0, "special:magic").?);
+    try std.testing.expectEqualStrings("name:custom", RemoteApp.unminimizeTarget(&buf, &placed, 0, "99").?);
+    var empty_placed = placed;
+    empty_placed[0].monitor.workspace = "";
+    try std.testing.expectEqual(@as(?[]const u8, null), RemoteApp.unminimizeTarget(&buf, &empty_placed, 0, "99"));
 }

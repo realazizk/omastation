@@ -22,7 +22,8 @@ pub const Bind = struct {
     non_consuming: bool = false,
 };
 
-pub fn parseBinds(arena: std.mem.Allocator, json: []const u8) hypr.Error![]Bind {
+pub fn parseBinds(arena: std.mem.Allocator, json_in: []const u8) hypr.Error![]Bind {
+    const json = try hypr.utf8Clean(arena, json_in);
     const J = struct {
         modmask: hypr.JsonNum(u32) = .{ .v = 0 },
         submap: hypr.JsonStr = .{},
@@ -55,7 +56,8 @@ pub fn parseBinds(arena: std.mem.Allocator, json: []const u8) hypr.Error![]Bind 
 }
 
 /// Current submap from `j/submap` ("default" becomes ""; bindings of no submap list "").
-pub fn parseSubmap(arena: std.mem.Allocator, json: []const u8) hypr.Error![]const u8 {
+pub fn parseSubmap(arena: std.mem.Allocator, json_in: []const u8) hypr.Error![]const u8 {
+    const json = try hypr.utf8Clean(arena, json_in);
     const name = (std.json.parseFromSliceLeaky(hypr.JsonStr, arena, json, .{}) catch return error.BadResponse).s;
     return if (std.mem.eql(u8, name, "default")) "" else name;
 }
@@ -135,6 +137,9 @@ test "parseBinds reads j/binds, ignoring unknown fields" {
     try testing.expectError(error.BadResponse, parseBinds(arena.allocator(), "not json"));
     try testing.expectEqualStrings("", try parseSubmap(arena.allocator(), "\"default\"\n"));
     try testing.expectEqualStrings("resize", try parseSubmap(arena.allocator(), "\"resize\"\n"));
+    const dirty = try parseBinds(arena.allocator(), "[{\"key\":\"F9\",\"description\":\"bad\xffbyte\"}]");
+    try testing.expectEqual(@as(usize, 1), dirty.len);
+    try testing.expectEqualStrings("bad?sub", try parseSubmap(arena.allocator(), "\"bad\xffsub\"\n"));
 }
 
 test "repeats go on for keys no binding takes, and for repeating bindings only" {

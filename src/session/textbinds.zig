@@ -14,7 +14,8 @@ const Devices = struct { keyboards: []const struct { name: hypr.JsonStr = .{}, a
 const Kb = struct { name: []const u8, active_keymap: []const u8 };
 
 /// Virtual keyboards are named after their process, so only `active_keymap` identifies text ones.
-pub fn parseTextKeyboards(arena: std.mem.Allocator, json: []const u8) hypr.Error![]const []const u8 {
+pub fn parseTextKeyboards(arena: std.mem.Allocator, json_in: []const u8) hypr.Error![]const []const u8 {
+    const json = try hypr.utf8Clean(arena, json_in);
     const parsed = std.json.parseFromSliceLeaky(Devices, arena, json, .{ .ignore_unknown_fields = true }) catch return error.BadResponse;
     var out: std.ArrayList([]const u8) = .empty;
     for (parsed.keyboards) |kb| {
@@ -144,7 +145,8 @@ pub fn sessionRepeat(configured: Repeat) Repeat {
 }
 
 /// Every virtual keyboard but the text ones: the main keyboard and an input method's.
-pub fn parseRepeatKeyboards(arena: std.mem.Allocator, json: []const u8) hypr.Error![]const []const u8 {
+pub fn parseRepeatKeyboards(arena: std.mem.Allocator, json_in: []const u8) hypr.Error![]const []const u8 {
+    const json = try hypr.utf8Clean(arena, json_in);
     const parsed = std.json.parseFromSliceLeaky(Devices, arena, json, .{ .ignore_unknown_fields = true }) catch return error.BadResponse;
     var out: std.ArrayList([]const u8) = .empty;
     for (parsed.keyboards) |kb| {
@@ -309,6 +311,9 @@ test "the text keyboards are those whose layout is the text keymap's" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("hl-virtual-keyboard-omastation-1", names[0]);
     try std.testing.expectError(error.BadResponse, parseTextKeyboards(arena.allocator(), "not json"));
+    const dirty = try parseTextKeyboards(arena.allocator(), "{\"keyboards\":[{\"name\":\"bad\xffdev\",\"active_keymap\":\"omastation text\"}]}");
+    try std.testing.expectEqual(@as(usize, 1), dirty.len);
+    try std.testing.expectEqualStrings("bad?dev", dirty[0]);
 }
 
 test "the rule is a Lua device rule, the name quoted" {
