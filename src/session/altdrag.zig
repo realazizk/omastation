@@ -60,7 +60,8 @@ pub const Bind = struct {
     description: []const u8 = "",
 };
 
-pub fn parseBinds(arena: std.mem.Allocator, json: []const u8) hypr.Error![]Bind {
+pub fn parseBinds(arena: std.mem.Allocator, json_in: []const u8) hypr.Error![]Bind {
+    const json = try hypr.utf8Clean(arena, json_in);
     const J = struct {
         modmask: hypr.JsonNum(u32) = .{ .v = 0 },
         mouse: bool = false,
@@ -112,13 +113,14 @@ fn isLuaDispatcher(dispatcher: []const u8) bool {
 pub fn plan(arena: std.mem.Allocator, binds: []const Bind) error{OutOfMemory}![]Twin {
     var out: std.ArrayList(Twin) = .empty;
     for (binds) |b| {
+        if (b.submap.len != 0) continue;
         if (b.modmask & mod_super == 0 or b.modmask & mod_alt != 0) continue;
         const button = mouseButton(b.key) orelse continue;
         if (!isLuaDispatcher(b.dispatcher)) continue;
         const ref = std.fmt.parseInt(u32, b.arg, 10) catch continue;
         const want = (b.modmask & ~mod_super) | mod_alt;
         const taken = for (binds) |o| {
-            if (o.modmask == want and mouseButton(o.key) == button) break true;
+            if (o.submap.len == 0 and o.modmask == want and mouseButton(o.key) == button) break true;
         } else false;
         if (taken) continue;
         var kb: [80]u8 = undefined;
@@ -251,6 +253,24 @@ test "plan and formatBind handle Hyprland 0.57 dispatchers and mouse flag" {
         "eval local f = debug.getregistry()[301]; if type(f) == \"function\" then hl.bind(\"SHIFT + ALT + mouse:274\", f, { description = \"omastation: Option + drag (macOS client)\" }) end",
         try formatBind(&buf, twins[2]),
     );
+}
+
+test "plan ignores submap bindings and parseBinds tolerates invalid UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const binds = [_]Bind{
+        .{ .modmask = 64, .key = "mouse:272", .dispatcher = "HL.Dispatcher(drag)", .arg = "10", .mouse = true },
+        .{ .modmask = 64, .submap = "vmware", .key = "mouse:273", .dispatcher = "HL.Dispatcher(resize)", .arg = "11", .mouse = true },
+        .{ .modmask = 8, .submap = "vmware", .key = "mouse:272", .dispatcher = "HL.Dispatcher(drag)", .arg = "12", .mouse = true },
+    };
+    const twins = try plan(arena.allocator(), &binds);
+    try std.testing.expectEqual(@as(usize, 1), twins.len);
+    try std.testing.expectEqualStrings("ALT + mouse:272", twins[0].keys);
+    try std.testing.expectEqual(@as(u32, 10), twins[0].ref);
+
+    const dirty = try parseBinds(arena.allocator(), "[{\"modmask\":64,\"key\":\"mouse:272\",\"description\":\"bad\xffbyte\",\"dispatcher\":\"__lua\",\"arg\":\"7\"}]");
+    try std.testing.expectEqual(@as(usize, 1), dirty.len);
+    try std.testing.expectEqualStrings("bad?byte", dirty[0].description);
 }
 
 test "lazy command: press and release together, nothing in between" {

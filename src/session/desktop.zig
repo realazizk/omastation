@@ -1061,8 +1061,11 @@ pub const Desktop = struct {
         @memcpy(more[0..d.monitors.len], d.monitors);
         more[d.monitors.len] = m;
         more[d.monitors.len].name = try a.dupe(u8, m.name);
+        more[d.monitors.len].description = try a.dupe(u8, m.description);
         more[d.monitors.len].workspace = "";
+        more[d.monitors.len].workspace_id = 0;
         more[d.monitors.len].special_workspace = "";
+        more[d.monitors.len].special_workspace_id = 0;
         more[d.monitors.len].focused = false;
         d.monitors = more;
         d.writeRestoreFile();
@@ -1094,7 +1097,7 @@ pub const Desktop = struct {
         };
         d.twin_count = 0;
         for (binds) |b| {
-            if (!std.mem.eql(u8, b.description, altdrag.description)) continue;
+            if (b.submap.len != 0 or !std.mem.eql(u8, b.description, altdrag.description)) continue;
             const button = std.fmt.parseInt(u32, if (std.mem.startsWith(u8, b.key, "mouse:")) b.key[6..] else "x", 10) catch continue;
             var kb: [80]u8 = undefined;
             d.recordTwin(altdrag.keyString(&kb, b.modmask, button) catch continue);
@@ -3082,4 +3085,41 @@ test "a desktop whose enter failed is restored without a lock" {
     d.leave();
     try std.testing.expect(!d.entered);
     try std.testing.expect(t.journal.find("ipc output remove RDP-1") != null);
+}
+
+test "recordMonitor duplicates description into the desktop's arena" {
+    var t: TestDesk = .{};
+    try t.start(1);
+    defer t.stop();
+    const d = t.d;
+    {
+        var tmp = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        try d.recordMonitor(.{
+            .name = try a.dupe(u8, "HDMI-A-2"),
+            .description = try a.dupe(u8, "Acme Display 4K SN-12345"),
+            .width = 3840,
+            .height = 2160,
+            .refresh = 60,
+            .x = 0,
+            .y = 0,
+            .scale = 1.5,
+            .transform = 0,
+            .disabled = false,
+            .workspace = try a.dupe(u8, "3"),
+            .workspace_id = 3,
+            .special_workspace = try a.dupe(u8, "special:minimized"),
+            .special_workspace_id = -98,
+            .focused = true,
+        });
+    }
+    const last = d.monitors[d.monitors.len - 1];
+    try std.testing.expectEqualStrings("HDMI-A-2", last.name);
+    try std.testing.expectEqualStrings("Acme Display 4K SN-12345", last.description);
+    try std.testing.expectEqualStrings("", last.workspace);
+    try std.testing.expectEqual(@as(i64, 0), last.workspace_id);
+    try std.testing.expectEqualStrings("", last.special_workspace);
+    try std.testing.expectEqual(@as(i64, 0), last.special_workspace_id);
+    try std.testing.expect(!last.focused);
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- Fixed: RDP connections failing with `BadResponse` on Hyprland 0.57.2 when a special or named workspace has no numeric `id` (such as `special:minimized`) (#24)
+- Fixed: RemoteApp window tracking and placement checks for open special workspaces and named workspaces without numeric IDs, non-numeric `movewindowv2` events, and special workspace selectors on Hyprland 0.57.2
+- Fixed: headless fallback Lua commands when an active named workspace has `w.id == nil` on Hyprland 0.57.2
+- Fixed: use-after-free of hotplugged monitor descriptions in `Desktop.recordMonitor`, submap isolation in Option + drag (`altdrag`), non-UTF-8 sanitization in Hyprland JSON parsers, and non-positive monitor scale guards in `console.rdpBaseX`
+
 ## 0.1.2
 
 - Packaging: build release packages for all x86-64 microarchitecture levels (`x86_64`, `x86_64_v2`, `x86_64_v3`, `x86_64_v4`); `omastation-bin` now automatically selects the highest level supported by the target CPU at install time (override with `OMASTATION_CPU`)

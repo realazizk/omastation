@@ -187,7 +187,7 @@ pub const MonitorState = struct {
     dpms: bool = true,
     /// Monitor id (what `j/clients` reports as a window's "monitor").
     id: i64 = -1,
-    /// Special workspace shown over the active one (id 0: none).
+    /// Special workspace shown over the active one (empty name: none).
     special_workspace: []const u8 = "",
     special_workspace_id: i64 = 0,
     /// Layer-shell exclusive zones (bars, docks) in logical pixels: left, top, right, bottom.
@@ -229,8 +229,8 @@ const JsonMonitor = struct {
     scale: JsonNum(f64),
     transform: JsonNum(u8) = .{ .v = 0 },
     disabled: bool = false,
-    activeWorkspace: struct { id: JsonNum(i64) = .{ .v = 0 }, name: JsonStr = .{} } = .{},
-    specialWorkspace: struct { id: JsonNum(i64) = .{ .v = 0 }, name: JsonStr = .{} } = .{},
+    activeWorkspace: struct { id: ?JsonNum(i64) = null, name: JsonStr = .{} } = .{},
+    specialWorkspace: struct { id: ?JsonNum(i64) = null, name: JsonStr = .{} } = .{},
     focused: bool = false,
     dpmsStatus: bool = true,
     reserved: [4]JsonNum(i32) = @splat(.{ .v = 0 }),
@@ -238,7 +238,7 @@ const JsonMonitor = struct {
 };
 
 /// Replaces invalid UTF-8 with '?': Hyprland's JSON can carry raw bytes (Latin-1 X11 titles).
-fn utf8Clean(arena: std.mem.Allocator, json: []const u8) Error![]const u8 {
+pub fn utf8Clean(arena: std.mem.Allocator, json: []const u8) Error![]const u8 {
     if (std.unicode.utf8ValidateSlice(json)) return json;
     var out = try arena.alloc(u8, json.len);
     var i: usize = 0;
@@ -275,12 +275,12 @@ pub fn parseMonitors(arena: std.mem.Allocator, json_in: []const u8) Error![]Moni
         .transform = m.transform.v,
         .disabled = m.disabled,
         .workspace = m.activeWorkspace.name.s,
-        .workspace_id = m.activeWorkspace.id.v,
+        .workspace_id = if (m.activeWorkspace.id) |id| id.v else 0,
         .focused = m.focused,
         .dpms = m.dpmsStatus,
         .id = m.id.v,
         .special_workspace = m.specialWorkspace.name.s,
-        .special_workspace_id = m.specialWorkspace.id.v,
+        .special_workspace_id = if (m.specialWorkspace.id) |id| id.v else 0,
         .reserved = .{ m.reserved[0].v, m.reserved[1].v, m.reserved[2].v, m.reserved[3].v },
         .description = m.description.s,
     };
@@ -314,14 +314,14 @@ pub const WorkspaceState = struct {
     }
 };
 
-const JsonWorkspace = struct { id: JsonNum(i64), name: JsonStr, monitor: JsonStr = .{}, windows: JsonNum(u32) = .{ .v = 0 } };
+const JsonWorkspace = struct { id: ?JsonNum(i64) = null, name: JsonStr, monitor: JsonStr = .{}, windows: JsonNum(u32) = .{ .v = 0 } };
 
 /// Parse `j/workspaces`. The result's strings live in `arena`.
 pub fn parseWorkspaces(arena: std.mem.Allocator, json_in: []const u8) Error![]WorkspaceState {
     const json = try utf8Clean(arena, json_in);
     const parsed = std.json.parseFromSliceLeaky([]JsonWorkspace, arena, json, .{ .ignore_unknown_fields = true }) catch |err| return jsonError(err);
     const out = try arena.alloc(WorkspaceState, parsed.len);
-    for (parsed, out) |w, *o| o.* = .{ .id = w.id.v, .name = w.name.s, .monitor = w.monitor.s, .windows = w.windows.v };
+    for (parsed, out) |w, *o| o.* = .{ .id = if (w.id) |id| id.v else 0, .name = w.name.s, .monitor = w.monitor.s, .windows = w.windows.v };
     return out;
 }
 
@@ -366,7 +366,7 @@ const JsonClient = struct {
     hidden: bool = false,
     at: [2]JsonNum(i64) = .{ .{ .v = 0 }, .{ .v = 0 } },
     size: [2]JsonNum(i64) = .{ .{ .v = 0 }, .{ .v = 0 } },
-    workspace: struct { id: JsonNum(i64) = .{ .v = 0 }, name: JsonStr = .{} } = .{},
+    workspace: struct { id: ?JsonNum(i64) = null, name: JsonStr = .{} } = .{},
     floating: bool = false,
     monitor: JsonNum(i64) = .{ .v = -1 },
     class: JsonStr = .{},
@@ -403,7 +403,7 @@ fn clientFromJson(j: JsonClient) Error!ClientState {
         .y = clampI32(j.at[1].v),
         .width = clampI32(j.size[0].v),
         .height = clampI32(j.size[1].v),
-        .workspace_id = j.workspace.id.v,
+        .workspace_id = if (j.workspace.id) |id| id.v else 0,
         .workspace = j.workspace.name.s,
         .floating = j.floating,
         .monitor = j.monitor.v,
@@ -500,7 +500,8 @@ pub fn parseEvent(line: []const u8) Error!Event {
         const c1 = std.mem.indexOfScalar(u8, data, ',') orelse return error.BadResponse;
         const rest = data[c1 + 1 ..];
         const c2 = std.mem.indexOfScalar(u8, rest, ',') orelse return error.BadResponse;
-        const id = std.fmt.parseInt(i64, rest[0..c2], 10) catch return error.BadResponse;
+        if (c2 == 0) return error.BadResponse;
+        const id = std.fmt.parseInt(i64, rest[0..c2], 10) catch 0;
         return .{ .move_window = .{ .address = try addressField(data[0..c1]), .workspace_id = id, .workspace = rest[c2 + 1 ..] } };
     }
     if (eql(u8, name, "changefloatingmode")) {
@@ -875,8 +876,9 @@ pub fn luaString(buf: []u8, s: []const u8) error{NoSpaceLeft}![]const u8 {
     return buf[0..n];
 }
 
-/// The id for normal workspaces, `name:` for named ones (negative ids read as relative).
+/// Special workspaces keep their name, positive ids use the number, else `name:`.
 pub fn workspaceSelector(buf: []u8, w: WorkspaceState) error{NoSpaceLeft}![]const u8 {
+    if (w.isSpecial()) return std.fmt.bufPrint(buf, "{s}", .{w.name});
     if (w.id > 0) return std.fmt.bufPrint(buf, "{d}", .{w.id});
     return std.fmt.bufPrint(buf, "name:{s}", .{w.name});
 }
@@ -1037,6 +1039,37 @@ test "parse workspaces and lock state" {
     );
     try std.testing.expectEqual(@as(usize, 2), ws.len);
     try std.testing.expect(!ws[0].isSpecial() and ws[1].isSpecial());
+    const ws57 = try parseWorkspaces(arena.allocator(),
+        \\[{"address":"1","id":1,"type":"normal","name":"1","monitor":"DP-1","windows":1},
+        \\ {"address":"special:minimized","type":"special","name":"special:minimized","monitor":"DP-1","windows":1},
+        \\ {"address":"custom","type":"normal","name":"custom","monitor":"DP-1","windows":2},
+        \\ {"address":"special:nullid","id":null,"type":"special","name":"special:nullid","monitor":"DP-1","windows":1}]
+    );
+    try std.testing.expectEqual(@as(usize, 4), ws57.len);
+    try std.testing.expectEqual(@as(i64, 1), ws57[0].id);
+    try std.testing.expectEqual(@as(i64, 0), ws57[1].id);
+    try std.testing.expect(ws57[1].isSpecial());
+    try std.testing.expectEqualStrings("special:minimized", ws57[1].name);
+    try std.testing.expectEqual(@as(i64, 0), ws57[2].id);
+    try std.testing.expect(!ws57[2].isSpecial());
+    try std.testing.expectEqual(@as(i64, 0), ws57[3].id);
+    try std.testing.expect(ws57[3].isSpecial());
+    var sel_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("name:custom", try workspaceSelector(&sel_buf, ws57[2]));
+    try std.testing.expectEqualStrings("special:minimized", try workspaceSelector(&sel_buf, ws57[1]));
+    const cs57 = try parseClients(arena.allocator(),
+        \\[{"address":"0x10","workspace":{"id":null,"name":"special:minimized"},"monitor":1}]
+    );
+    try std.testing.expectEqual(@as(i64, 0), cs57[0].workspace_id);
+    try std.testing.expectEqualStrings("special:minimized", cs57[0].workspace);
+    const ms57 = try parseMonitors(arena.allocator(),
+        \\[{"id":1,"name":"DP-1","width":1920,"height":1080,"refreshRate":60.0,"x":0,"y":0,"scale":1.0,
+        \\  "activeWorkspace":{"id":null,"name":"custom"},"specialWorkspace":{"id":null,"name":"special:minimized"}}]
+    );
+    try std.testing.expectEqual(@as(i64, 0), ms57[0].workspace_id);
+    try std.testing.expectEqualStrings("custom", ms57[0].workspace);
+    try std.testing.expectEqual(@as(i64, 0), ms57[0].special_workspace_id);
+    try std.testing.expectEqualStrings("special:minimized", ms57[0].special_workspace);
     try std.testing.expect(try lockedFromMonitorsJson(arena.allocator(),
         \\[{"name":"DP-1","solitaryBlockedBy":["WINDOWED","LOCK"]}]
     ));
@@ -1052,6 +1085,18 @@ test "window addresses, events and dispatches" {
     const e = try parseEvent("windowtitlev2>>55d0,a, b,c");
     try std.testing.expectEqual(@as(u64, 0x55d0), e.window_title.address);
     try std.testing.expectEqualStrings("a, b,c", e.window_title.title);
+    const mv_num = try parseEvent("movewindowv2>>55d0,2,2");
+    try std.testing.expectEqual(@as(u64, 0x55d0), mv_num.move_window.address);
+    try std.testing.expectEqual(@as(i64, 2), mv_num.move_window.workspace_id);
+    try std.testing.expectEqualStrings("2", mv_num.move_window.workspace);
+    const mv_special = try parseEvent("movewindowv2>>55d0,special:minimized,special:minimized");
+    try std.testing.expectEqual(@as(u64, 0x55d0), mv_special.move_window.address);
+    try std.testing.expectEqual(@as(i64, 0), mv_special.move_window.workspace_id);
+    try std.testing.expectEqualStrings("special:minimized", mv_special.move_window.workspace);
+    const mv_named = try parseEvent("movewindowv2>>55d0,custom,custom");
+    try std.testing.expectEqual(@as(i64, 0), mv_named.move_window.workspace_id);
+    try std.testing.expectEqualStrings("custom", mv_named.move_window.workspace);
+    try std.testing.expectError(error.BadResponse, parseEvent("movewindowv2>>55d0,,special:minimized"));
     try std.testing.expectEqual(@as(?u64, null), (try parseEvent("activewindowv2>>")).active_window);
     try std.testing.expectError(error.BadResponse, parseEvent("closewindow>>zz"));
     try std.testing.expectError(error.BadResponse, parseEvent("no separator"));

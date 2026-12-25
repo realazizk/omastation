@@ -172,11 +172,16 @@ fn isSpecial(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "special:");
 }
 
+fn sameWorkspace(id_a: i64, name_a: []const u8, id_b: i64, name_b: []const u8) bool {
+    if (id_a != 0 or id_b != 0) return id_a == id_b;
+    return name_a.len > 0 and std.mem.eql(u8, name_a, name_b);
+}
+
 /// On its output's active or special workspace, or pinned.
 fn shownOn(p: *const Placed, cl: hypr.ClientState) bool {
     if (cl.pinned) return true;
-    if (cl.workspace_id == p.monitor.workspace_id) return true;
-    return p.monitor.special_workspace_id != 0 and cl.workspace_id == p.monitor.special_workspace_id;
+    if (sameWorkspace(cl.workspace_id, cl.workspace, p.monitor.workspace_id, p.monitor.workspace)) return true;
+    return sameWorkspace(cl.workspace_id, cl.workspace, p.monitor.special_workspace_id, p.monitor.special_workspace);
 }
 
 fn minimizedWorkspaceShown(placed: []const Placed) bool {
@@ -457,7 +462,9 @@ fn samePlacement(a: []const Placed, b: []const Placed) bool {
         if (x.index != y.index or x.monitor.x != y.monitor.x or x.monitor.y != y.monitor.y or
             x.monitor.width != y.monitor.width or x.monitor.height != y.monitor.height or
             x.monitor.scale != y.monitor.scale or x.monitor.workspace_id != y.monitor.workspace_id or
-            x.monitor.special_workspace_id != y.monitor.special_workspace_id) return false;
+            !std.mem.eql(u8, x.monitor.workspace, y.monitor.workspace) or
+            x.monitor.special_workspace_id != y.monitor.special_workspace_id or
+            !std.mem.eql(u8, x.monitor.special_workspace, y.monitor.special_workspace)) return false;
     }
     return true;
 }
@@ -473,4 +480,78 @@ test "geometry: logical to RDP pixels and back at 125%" {
     try std.testing.expectEqual(Rect{ .x = 1380, .y = 40, .width = 800, .height = 600 }, p.toLogical(r));
     try std.testing.expectEqual(@as(?Rect, .{ .x = 1000, .y = 0, .width = 920, .height = 100 }), (Rect{ .x = 1000, .y = -50, .width = 2000, .height = 150 }).intersect(p.rdpRect()));
     try std.testing.expectEqual(@as(?Rect, null), (Rect{ .x = 1920, .y = 0, .width = 10, .height = 10 }).intersect(p.rdpRect()));
+}
+
+test "special and named workspaces without numeric ids (Hyprland 0.57)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const base_mon: hypr.MonitorState = .{
+        .name = "RDP-1",
+        .width = 1920,
+        .height = 1080,
+        .refresh = 60,
+        .x = 0,
+        .y = 0,
+        .scale = 1,
+        .transform = 0,
+        .disabled = false,
+        .workspace = "1",
+        .workspace_id = 1,
+        .id = 1,
+    };
+    const clients = [_]hypr.ClientState{
+        .{ .address = 1, .workspace_id = 1, .workspace = "1", .monitor = 1, .width = 800, .height = 600 },
+        .{ .address = 2, .workspace_id = 0, .workspace = "special:minimized", .monitor = 1, .width = 400, .height = 300 },
+        .{ .address = 3, .workspace_id = 0, .workspace = "custom", .monitor = 1, .width = 500, .height = 400 },
+        .{ .address = 4, .workspace_id = 0, .workspace = "other", .monitor = 1, .width = 500, .height = 400 },
+    };
+
+    const closed = try build(a, &clients, &.{base_mon}, 1, .{});
+    try std.testing.expectEqual(@as(usize, 1), closed.windows.len);
+    try std.testing.expectEqual(@as(u64, 1), closed.windows[0].address);
+
+    var special_open = base_mon;
+    special_open.special_workspace = "special:minimized";
+    special_open.special_workspace_id = 0;
+    const open = try build(a, &clients, &.{special_open}, 2, .{});
+    try std.testing.expectEqual(@as(usize, 2), open.windows.len);
+    try std.testing.expectEqual(@as(u64, 2), open.windows[0].address);
+    try std.testing.expectEqual(Show.normal, open.windows[0].show);
+    try std.testing.expectEqual(@as(u64, 1), open.windows[1].address);
+
+    var named_mon = base_mon;
+    named_mon.workspace = "custom";
+    named_mon.workspace_id = 0;
+    const named = try build(a, &clients, &.{named_mon}, 3, .{});
+    try std.testing.expectEqual(@as(usize, 1), named.windows.len);
+    try std.testing.expectEqual(@as(u64, 3), named.windows[0].address);
+    try std.testing.expectEqual(Show.normal, named.windows[0].show);
+
+    var legacy_mon = base_mon;
+    legacy_mon.special_workspace = "special:magic";
+    legacy_mon.special_workspace_id = -98;
+    const legacy_clients = [_]hypr.ClientState{
+        .{ .address = 10, .workspace_id = -98, .workspace = "special:magic", .monitor = 1, .width = 400, .height = 300 },
+    };
+    const legacy = try build(a, &legacy_clients, &.{legacy_mon}, 10, .{});
+    try std.testing.expectEqual(@as(usize, 1), legacy.windows.len);
+    try std.testing.expectEqual(@as(u64, 10), legacy.windows[0].address);
+
+    const p_closed = [_]Placed{.{ .output = .{ .name = "RDP-1" }, .index = 0, .monitor = base_mon }};
+    const p_open = [_]Placed{.{ .output = .{ .name = "RDP-1" }, .index = 0, .monitor = special_open }};
+    const p_named = [_]Placed{.{ .output = .{ .name = "RDP-1" }, .index = 0, .monitor = named_mon }};
+    var other_named = named_mon;
+    other_named.workspace = "other";
+    const p_other = [_]Placed{.{ .output = .{ .name = "RDP-1" }, .index = 0, .monitor = other_named }};
+    try std.testing.expect(!samePlacement(&p_closed, &p_open));
+    try std.testing.expect(!samePlacement(&p_named, &p_other));
+    try std.testing.expect(samePlacement(&p_open, &p_open));
+
+    var tracker = Tracker.init(std.testing.allocator, .{}, .{});
+    defer tracker.deinit();
+    tracker.dirty = false;
+    _ = try tracker.handleEvent("movewindowv2>>55d0,special:minimized,special:minimized");
+    try std.testing.expect(tracker.dirty);
 }
