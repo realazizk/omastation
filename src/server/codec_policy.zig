@@ -220,7 +220,11 @@ pub fn forLegacy(cc: *const caps.ClientCaps, bpp: u16, o: Options) Legacy {
         }
     }
     if (o.nscodec and cc.surface_commands & caps.surfcmds_set_surface_bits != 0) {
-        if (codecs.nscodec_id) |id| p.motion = .{ .nscodec = .{ .id = id, .caps = codecs.nscodec_caps.? } };
+        if (codecs.nscodec_id) |id| {
+            p.motion = .{ .nscodec = .{ .id = id, .caps = codecs.nscodec_caps.? } };
+            // Windows mstsc.exe only sends TS_FRAME_ACKNOWLEDGE_PDU for RemoteFX STREAM_SURFACE_BITS, not SET_SURFACE_BITS.
+            if (cc.os_major_type == 1) p.frame_ack = false;
+        }
     }
     return p;
 }
@@ -395,4 +399,30 @@ test "an ICAP the server cannot honour drops RemoteFX only (MS-RDPRFX 3.1.5.1); 
     try testing.expect(forLegacy(&cc, 32, .{}).motion == null);
     cc.bitmap_codecs = &.{};
     try testing.expect(forLegacy(&cc, 32, .{}).motion == null);
+}
+
+test "Windows clients disable frame_ack for NSCodec but keep it for RemoteFX; Unix clients keep both" {
+    const gpa = testing.allocator;
+    const both = try bitmapCodecsBody(gpa, true, rfx.clw_entropy_rlgr3, true);
+    defer gpa.free(both);
+    var win_nsc: caps.ClientCaps = .{
+        .os_major_type = 1,
+        .bitmap_codecs = both,
+        .surface_commands = caps.surfcmds_set_surface_bits | caps.surfcmds_frame_marker,
+        .frame_acknowledge = 16,
+    };
+    win_nsc.seen |= 1 << @backingInt(caps.Type.bitmap_codecs);
+    const pn = forLegacy(&win_nsc, 32, .{});
+    try testing.expectEqual(@as(u8, 1), pn.motion.?.nscodec.id);
+    try testing.expect(!pn.frame_ack);
+    win_nsc.surface_commands |= caps.surfcmds_stream_surface_bits;
+    const pr = forLegacy(&win_nsc, 32, .{});
+    try testing.expectEqual(@as(u8, 3), pr.motion.?.remotefx.id);
+    try testing.expect(pr.frame_ack);
+    var unix_nsc = win_nsc;
+    unix_nsc.os_major_type = 4;
+    unix_nsc.surface_commands = caps.surfcmds_set_surface_bits | caps.surfcmds_frame_marker;
+    const pu = forLegacy(&unix_nsc, 32, .{});
+    try testing.expectEqual(@as(u8, 1), pu.motion.?.nscodec.id);
+    try testing.expect(pu.frame_ack);
 }

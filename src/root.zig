@@ -3,6 +3,7 @@
 
 pub const bytes = @import("core/bytes.zig");
 pub const logging = @import("core/logging.zig");
+pub const pipewire = @import("core/pipewire.zig");
 pub const tpkt = @import("proto/tpkt.zig");
 pub const x224 = @import("proto/x224.zig");
 pub const ber = @import("proto/ber.zig");

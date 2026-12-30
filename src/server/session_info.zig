@@ -54,8 +54,7 @@ pub const SessionInfo = struct {
 
     pub fn tick(s: *SessionInfo, now_ms: i64) vc.Error!?i64 {
         try s.leds.check(s.conn, sessionLeds(s.conn));
-        if (s.conn.desktop) |d| if (d.bells > 0) {
-            d.bells = 0;
+        if (s.conn.desktop) |d| if (d.takeBells() > 0) {
             if (now_ms >= s.next_bell_ms and s.conn.established) {
                 try sendPlaySound(s.conn, bell);
                 s.next_bell_ms = now_ms + bell_gap_ms;
@@ -111,7 +110,7 @@ fn macKeys(s: *SessionInfo, ev: fastpath.InputEvent) void {
     if (cfg.alt_drag != .auto) return;
     if (!altdrag.guessFromKeys(c.client_caps.os_major_type)) return;
     const d = c.desktop orelse return;
-    if (d.alt_drag) return;
+    if (d.altDrag()) return;
     switch (ev) {
         .scancode => |k| if (s.lazy.key(k.code, k.flags, conn_mod.nowMs())) {
             log.info("{s}: the Windows key came pressed and released at once, as the Windows App for macOS sends ⌘: adding Option + drag", .{c.peer});

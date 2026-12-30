@@ -1,35 +1,40 @@
 pkgname=omastation
 pkgver=0.1.3
 pkgrel=1
-pkgdesc="RDP server for your Hyprland desktop"
+pkgdesc="RDP server for Hyprland and KDE Plasma Wayland desktops"
 url="https://github.com/realazizk/omastation"
 arch=(x86_64)
 license=(MIT)
-# gcc, pkgconf, binutils: the Hyprland plugin is rebuilt after every Hyprland update.
-depends=(binutils fuse3 gcc gsm hyprland jq libfdk-aac libpipewire libva libxkbcommon mesa openssl opus pam pkgconf vulkan-icd-loader)
+depends=(binutils fuse3 gcc gsm jq libei libfdk-aac libpipewire libva libxkbcommon mesa openssl opus pam pkgconf systemd-libs vulkan-icd-loader)
 # openh264: its headers; the library is loaded at run time when installed.
 makedepends=(git openh264 vulkan-headers 'zig>=0.17' 'zig<0.18')
 # Not stripped: a panic's trace needs the binary's DWARF.
 options=(!debug !strip)
-optdepends=('openh264: H.264 in software without a VA-API GPU (NVIDIA, virtual machines)'
+optdepends=('hyprland: Hyprland compositor backend'
+            'kscreen: fallback KDE output recovery via kscreen-doctor'
+            'kwin: KDE Plasma Wayland compositor backend'
+            'openh264: H.264 in software without a VA-API GPU (NVIDIA, virtual machines)'
             'pipewire: audio to the client, the client microphone as a source (with wireplumber)'
             'ufw: firewall profile for port 3389 (TCP and UDP)')
-# Rebuilds the plugin for the Hyprland on the machine it is installed on.
 backup=(etc/ufw/applications.d/omastation)
 install=omastation.install
 source=("omastation::git+file://${startdir%/packaging/omastation}"
         omastation.service
         omastation-helper@.service
         omastation-recover
+        omastation.desktop
         omastation.ufw
         omastation-plugin.hook
+        omastation-kwin-plugin.hook
         omastation-ufw.hook)
 sha256sums=('SKIP'
-            '7cc10fb232c639d1dbe1ea53633ec9dd88895209e15b204b65b389d181cd1dc3'
+            '5f20cc8e59a2ac2081f2af55f975052452dcebb4de39698b0105e34987405894'
             'd0ed0842b1fa53e25c02a5c38737b90dab54f75a6b8bb1fa0eacf73f2abbd151'
-            'fd6d8ae980535d71fcf4d5a810f5f1209f59a93775f99927cd3132e87f00ef50'
+            'd17f4a0026208e0ae26785c32c3eabdad331dd94483d13f6992042d418b7352a'
+            'd337d1f60882d191257f5f6c80f33977da99ad3e250f74030e41d453e93a9d37'
             '66665335d168f38c17590dae7d382fc578fe19eb8b9d347e1f46cf0674cdcaf9'
             'dec64679a71d18bde0e212669121ca6844585f9856b5272194a0303579386d05'
+            '3a53e0029b0e314e2ad2fb5db97a904cbebc866d98143ced7ae01170a12c32c5'
             '2ddc6cda34d59199aca17a251dd8cb3e9991cdab2a1bcff6395c14d89a455900')
 
 # The version in build.zig.zon.
@@ -54,7 +59,12 @@ _cpu_level() {
 build() {
   cd omastation
   ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-global-cache" zig build -Doptimize=ReleaseSafe -Dcpu="$(_cpu_level)"
-  sh plugin/build.sh plugin "$srcdir/omastation-plugin.so"
+  if [ -x /usr/bin/Hyprland ] && [ -d /usr/include/hyprland ] && pkg-config --exists hyprland; then
+    sh plugin/build.sh plugin "$srcdir/omastation-plugin.so"
+  fi
+  if [ -x /usr/bin/kwin_wayland ] && [ -f /usr/include/kwin/plugin.h ] && [ -f /usr/include/kwin/config-kwin.h ] && pkg-config --exists Qt6Core Qt6DBus Qt6Gui; then
+    sh plugin/kwin/build.sh plugin/kwin "$srcdir/omastation-kwin.so"
+  fi
 }
 
 package() {
@@ -62,10 +72,20 @@ package() {
   install -Dm644 omastation.service "$pkgdir/usr/lib/systemd/user/omastation.service"
   install -Dm644 omastation-helper@.service "$pkgdir/usr/lib/systemd/system/omastation-helper@.service"
   install -Dm755 omastation-recover "$pkgdir/usr/lib/omastation/omastation-recover"
-  install -Dm755 omastation-plugin.so "$pkgdir/usr/lib/omastation/omastation-plugin.so"
+  install -Dm644 omastation.desktop "$pkgdir/usr/share/applications/omastation.desktop"
+  if [ -f "$srcdir/omastation-plugin.so" ]; then
+    install -Dm755 "$srcdir/omastation-plugin.so" "$pkgdir/usr/lib/omastation/omastation-plugin.so"
+  fi
   install -Dm755 omastation/plugin/build.sh "$pkgdir/usr/lib/omastation/omastation-plugin-build"
   install -Dm644 omastation/plugin/omastation-plugin.cpp "$pkgdir/usr/share/omastation/plugin/omastation-plugin.cpp"
   install -Dm644 omastation-plugin.hook "$pkgdir/usr/share/libalpm/hooks/omastation-plugin.hook"
+  if [ -f "$srcdir/omastation-kwin.so" ]; then
+    install -Dm755 "$srcdir/omastation-kwin.so" "$pkgdir/usr/lib/qt6/plugins/kwin/plugins/omastation.so"
+  fi
+  install -Dm755 omastation/plugin/kwin/build.sh "$pkgdir/usr/lib/omastation/omastation-kwin-plugin-build"
+  install -Dm644 omastation/plugin/kwin/omastation-kwin.cpp "$pkgdir/usr/share/omastation/kwin-plugin/omastation-kwin.cpp"
+  install -Dm644 omastation/plugin/kwin/metadata.json "$pkgdir/usr/share/omastation/kwin-plugin/metadata.json"
+  install -Dm644 omastation-kwin-plugin.hook "$pkgdir/usr/share/libalpm/hooks/omastation-kwin-plugin.hook"
   install -Dm644 omastation-ufw.hook "$pkgdir/usr/share/libalpm/hooks/omastation-ufw.hook"
   install -Dm644 omastation.ufw "$pkgdir/etc/ufw/applications.d/omastation"
   install -Dm644 omastation/LICENSE "$pkgdir/usr/share/licenses/omastation/LICENSE"

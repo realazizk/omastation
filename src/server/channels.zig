@@ -486,7 +486,7 @@ pub fn sendDesktopFrame(c: *Conn, f: *const wl.Frame, gpu: ?gpucap.Handle) conn_
     const h = if (swap) f.width else f.height;
     if (w != c.enc.width or h != c.enc.height) try resizeSurface(c, w, h);
     if (c.reactivating) return; // no output until the client has finalized
-    if (lay.b == 0 and f.transform == .normal and !f.y_invert) return sendFrame(c, f.data, f.stride);
+    if (lay.b == 0 and f.transform == .normal and !f.y_invert) return sendFrameFrom(c, .{ .cpu = .{ .pixels = f.data, .stride = f.stride, .damage = f.damage } });
     try sendFrame(c, try upright(c, f, lay), @as(usize, w) * 4);
 }
 
@@ -625,7 +625,7 @@ pub fn reactivated(c: *Conn) conn_mod.Error!void {
 
 /// Where a frame's changes come from: its pixels (diffed on the CPU) or the GPU path.
 const Source = union(enum) {
-    cpu: struct { pixels: []const u8, stride: usize },
+    cpu: struct { pixels: []const u8, stride: usize, damage: []const wl.capture.Rect = &.{} },
     gpu: struct { handle: gpucap.Handle, frame: *const wl.Frame },
 };
 
@@ -635,7 +635,7 @@ fn diffFrom(c: *Conn, src: Source) conn_mod.Error!?usize {
         .cpu => |p| {
             // A shadow lagging the screen (GPU capture left tiles on the GPU) is no reference.
             try c.enc.freshenAll();
-            const n = try c.enc.diff(p.pixels, p.stride);
+            const n = try c.enc.diffDamaged(p.pixels, p.stride, p.damage);
             c.enc.gpu_token = 0;
             return n;
         },

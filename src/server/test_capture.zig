@@ -93,7 +93,7 @@ pub const TestCapture = struct {
             return;
         }
         const f = cap.takeFrame() orelse return;
-        const gpu: ?gpucap.Handle = if (t.gpu_shared != null) .{ .out = &t.gpu_out, .cap = cap } else null;
+        const gpu: ?gpucap.Handle = if (t.gpu_shared != null) t.gpu_out.handle(cap) else null;
         channels.sendDesktopFrame(c, f, gpu) catch |err| switch (err) {
             error.InvalidDimensions => log.warn("{s}: skipping a {d}x{d} frame with stride {d}", .{ c.peer, f.width, f.height, f.stride }),
             else => return err,

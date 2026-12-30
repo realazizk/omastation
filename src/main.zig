@@ -46,19 +46,25 @@ const log = std.log.scoped(.main);
 const usage =
     \\usage: omastation [options]            run the server
     \\       omastation passwd [options]     store the NLA verifier for a user
+    \\       omastation kde-recover-outputs [STATE_PATH]
+    \\                                       restore KDE physical outputs after a crash
     \\
     \\server options:
     \\  --port N               TCP port (default 3389)
     \\  --cert FILE            TLS certificate (PEM); generated if missing
     \\  --key FILE             TLS private key (PEM); generated if missing
     \\  --credentials FILE     NLA verifier store (default ~/.config/omastation/credentials)
-    \\  --pam-service NAME     PAM service for the delegated password (default system-remote-login)
+    \\  --pam-service NAME     PAM service for the delegated password (default system-remote-login,
+    \\                         falling back to remote if absent)
     \\  --no-pam               skip the PAM check after NLA (development only)
     \\  --no-hybrid-ex         select plain HYBRID even if the client offers HYBRID_EX
     \\  --insecure-allow-tls   accept TLS without NLA; NO authentication (development only)
     \\  --desktop              serve the real desktop: lock-screen takeover, physical
     \\                         monitors off while connected (without it: a test pattern)
-    \\  --lock-command CMD     locks the session on disconnect (default omarchy-system-lock)
+    \\  --backend MODE         compositor backend for --desktop: auto (default),
+    \\                         hyprland, kde
+    \\  --lock-command CMD     locks the session on disconnect (default omarchy-system-lock
+    \\                         on Hyprland, D-Bus ScreenSaver on KDE)
     \\  --no-headless-lock     with no monitor lit at start (a machine without one), do
     \\                         not lock the session before listening
     \\  --lock-at-start        lock the session before listening even with a monitor lit:
@@ -150,7 +156,8 @@ const usage =
     \\  --no-remoteapp         clients asking for RemoteApp get the full desktop
     \\  --remoteapp-launcher "CMD ARGS"
     \\                         put in front of RemoteApp programs (default:
-    \\                         "uwsm-app --" when uwsm-app is on $PATH)
+    \\                         "uwsm-app --" when uwsm-app is on $PATH, else on KDE
+    \\                         "systemd-run --user --scope --" when systemd-run is on $PATH)
     \\  --no-udp               no UDP side channels (multitransport): TCP only
     \\  --udp-version V        highest RDP-UDP version answered: 1, 2 (default) or
     \\                         3 (RDP-UDP2)
@@ -180,12 +187,15 @@ const Options = struct {
     key_path: ?[:0]const u8 = null,
     credentials_path: ?[:0]const u8 = null,
     pam_service: [:0]const u8 = "system-remote-login",
+    pam_service_set: bool = false,
     no_pam: bool = false,
     allow_tls: bool = false,
     hybrid_ex: bool = true,
     user: ?[:0]const u8 = null,
     desktop: bool = false,
+    backend: omastation.session.backend.Kind = .auto,
     lock_command: []const u8 = "omarchy-system-lock",
+    lock_command_set: bool = false,
     /// No monitor lit at start: lock the session before listening (session/headless.zig).
     headless_lock: bool = true,
     /// Lock the session before listening whatever is lit.
@@ -237,6 +247,9 @@ pub fn main(init: std.process.Init) !void {
         return omastation.session.helper.run(.{ .socket_path = sock, .allow_uid = uid });
     } else if (args.len > 1 and std.mem.eql(u8, args[1], "fence-list")) {
         return fenceList(arena);
+    } else if (args.len > 1 and std.mem.eql(u8, args[1], "kde-recover-outputs")) {
+        const explicit_path: ?[:0]const u8 = if (args.len > 2) try arena.dupeSentinel(u8, args[2], 0) else null;
+        return kdeRecoverOutputs(gpa, arena, init.environ_map, explicit_path);
     } else if (args.len > 2 and std.mem.eql(u8, args[1], "sspi-harness")) {
         // Hidden SSPI test tool.
         harness_dir = args[2];
@@ -251,6 +264,14 @@ pub fn main(init: std.process.Init) !void {
     }
 
     o.features.io = init.io;
+
+    if (!o.no_pam) {
+        const pam_res = resolvePamService(if (o.pam_service_set) o.pam_service else null, "/etc/pam.d");
+        o.pam_service = pam_res.service;
+        if (pam_res.fell_back_to_remote) {
+            log.info("PAM service /etc/pam.d/system-remote-login not found; using 'remote' (/etc/pam.d/remote)", .{});
+        }
+    }
 
     const dir = try configDir(arena, init.environ_map);
     _ = c.mkdir(dir.ptr, 0o700);
@@ -316,73 +337,175 @@ pub fn main(init: std.process.Init) !void {
         } });
     };
     if (o.desktop) {
-        const ipc = omastation.session.hypr.Ipc.fromEnv(init.environ_map) catch
-            return fail("--desktop: not inside a Hyprland session (HYPRLAND_INSTANCE_SIGNATURE unset)");
-        // The Option + drag bindings in force, for omastation-recover.
-        const binds_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt| blk: {
-            const dir_z = try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation" }, 0);
-            _ = c.mkdir(dir_z.ptr, 0o700);
-            break :blk try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/alt-drag-binds" }, 0);
-        } else null;
-        if (binds_state) |p| omastation.session.altdrag.removeStale(&ipc, gpa, p);
-        // The console's restore plan while remote, for omastation-recover.
-        const console_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
-            try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/console-restore" }, 0)
-        else
-            null;
-        // Omarchy's per-monitor workspace blocks, as its paths.lua finds them, and the command
-        // that gives them back while the RDP outputs have them.
-        const state_base: ?[]const u8 = if (init.environ_map.get("XDG_STATE_HOME")) |x|
-            (if (x.len > 0) x else null)
-        else if (init.environ_map.get("HOME")) |home|
-            try std.mem.concat(arena, u8, &.{ home, "/.local/state" })
-        else
-            null;
-        const omarchy_blocks: []const [:0]const u8 = if (state_base) |base| blk: {
-            const paths = try arena.alloc([:0]const u8, omastation.session.wsblocks.state_files.len);
-            for (omastation.session.wsblocks.state_files, paths) |rel, *p| {
-                p.* = try std.mem.concatWithSentinel(arena, u8, &.{ base, rel }, 0);
-            }
-            break :blk paths;
-        } else &.{};
-        const blocks_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
-            try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/omarchy-blocks" }, 0)
-        else
-            null;
-        // Loaded as a content-named copy in the runtime directory, so an upgraded plugin is new
-        // code in a running Hyprland; omastation-recover unloads it when the service stops.
-        if (o.hyprland_plugin) |p| {
-            const staging: ?omastation.session.plugin.Staging = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
-                try omastation.session.plugin.Staging.inRuntimeDir(arena, rt)
-            else
-                null;
-            var text: [400]u8 = undefined;
-            _ = omastation.session.plugin.activate(&ipc, gpa, p, staging, &text);
-        }
-        // Bindings back on for keyboard names a previous run may have left without them.
-        omastation.session.textbinds.resetStale(&ipc, gpa);
-        // A machine without a monitor that signed in by itself is locked before anyone can connect.
-        if (o.headless_lock or o.lock_at_start) _ = omastation.session.headless.lockAtStart(&ipc, gpa, .{
-            .lock_command = o.lock_command,
-            .status_command = omastation.session.desktop.default_locker_status_command,
-            .always = o.lock_at_start,
-        });
-        desktop_cfg = .{
-            .ipc = ipc,
-            .seat = &seat,
-            .lock_command = o.lock_command,
-            .helper_socket = o.helper_socket,
-            .require_fence = o.require_fence,
-            .reconnect_grace_ms = o.reconnect_grace_s * 1000,
-            .alt_drag = o.alt_drag,
-            .binds_state_path = binds_state,
-            .console_state_path = console_state,
-            .omarchy_blocks_paths = omarchy_blocks,
-            .blocks_state_path = blocks_state,
-            .capture_backend = o.capture_backend,
-            .cursor = o.cursor,
-            .gpu_capture = o.gpu_capture,
+        const detected = omastation.session.backend.detect(init.environ_map, o.backend) catch |err| switch (err) {
+            error.NoHyprland => return fail("--desktop: not inside a Hyprland session (HYPRLAND_INSTANCE_SIGNATURE unset)"),
+            error.NoKde => return fail("--desktop: not inside a KDE Plasma Wayland session (WAYLAND_DISPLAY / DBUS_SESSION_BUS_ADDRESS unset)"),
+            error.NoCompositor => return fail("--desktop: no supported compositor detected (Hyprland or KDE Plasma Wayland)"),
         };
+        switch (detected) {
+            .hypr => |ipc| {
+                const lock_cmd = if (o.lock_command_set) o.lock_command else "omarchy-system-lock";
+                const binds_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt| blk: {
+                    const dir_z = try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation" }, 0);
+                    _ = c.mkdir(dir_z.ptr, 0o700);
+                    break :blk try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/alt-drag-binds" }, 0);
+                } else null;
+                if (binds_state) |p| omastation.session.altdrag.removeStale(&ipc, gpa, p);
+                const console_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
+                    try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/console-restore" }, 0)
+                else
+                    null;
+                const state_base: ?[]const u8 = if (init.environ_map.get("XDG_STATE_HOME")) |x|
+                    (if (x.len > 0) x else null)
+                else if (init.environ_map.get("HOME")) |home|
+                    try std.mem.concat(arena, u8, &.{ home, "/.local/state" })
+                else
+                    null;
+                const omarchy_blocks: []const [:0]const u8 = if (state_base) |base| blk: {
+                    const paths = try arena.alloc([:0]const u8, omastation.session.wsblocks.state_files.len);
+                    for (omastation.session.wsblocks.state_files, paths) |rel, *p| {
+                        p.* = try std.mem.concatWithSentinel(arena, u8, &.{ base, rel }, 0);
+                    }
+                    break :blk paths;
+                } else &.{};
+                const blocks_state: ?[:0]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
+                    try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/omarchy-blocks" }, 0)
+                else
+                    null;
+                if (o.hyprland_plugin) |p| {
+                    const staging: ?omastation.session.plugin.Staging = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt|
+                        try omastation.session.plugin.Staging.inRuntimeDir(arena, rt)
+                    else
+                        null;
+                    var text: [400]u8 = undefined;
+                    _ = omastation.session.plugin.activate(&ipc, gpa, p, staging, &text);
+                }
+                omastation.session.textbinds.resetStale(&ipc, gpa);
+                if (o.headless_lock or o.lock_at_start) _ = omastation.session.headless.lockAtStart(&ipc, gpa, .{
+                    .lock_command = lock_cmd,
+                    .status_command = omastation.session.desktop.default_locker_status_command,
+                    .always = o.lock_at_start,
+                });
+                desktop_cfg = .{
+                    .backend = .{ .hypr = ipc },
+                    .seat = &seat,
+                    .lock_command = lock_cmd,
+                    .helper_socket = o.helper_socket,
+                    .require_fence = o.require_fence,
+                    .reconnect_grace_ms = o.reconnect_grace_s * 1000,
+                    .alt_drag = o.alt_drag,
+                    .binds_state_path = binds_state,
+                    .console_state_path = console_state,
+                    .omarchy_blocks_paths = omarchy_blocks,
+                    .blocks_state_path = blocks_state,
+                    .capture_backend = o.capture_backend,
+                    .cursor = o.cursor,
+                    .gpu_capture = o.gpu_capture,
+                };
+            },
+            .kde => |kde_cfg| {
+                const kde = omastation.session.kde;
+                const lock_cmd = if (o.lock_command_set) o.lock_command else "";
+                if (!o.launcher_set and o.features.remoteapp_launcher.len == 0) {
+                    if (o.features.remoteapp_path) |path| {
+                        if (omastation.session.xdg.findProgram(arena, "systemd-run", path) != null) {
+                            o.features.remoteapp_launcher = &.{ "systemd-run", "--user", "--scope", "--" };
+                        }
+                    }
+                }
+                const rt_dir: ?[]const u8 = if (init.environ_map.get("XDG_RUNTIME_DIR")) |rt| (if (rt.len > 0) rt else null) else null;
+                if (rt_dir) |rt| {
+                    const dir_z = try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation" }, 0);
+                    _ = c.mkdir(dir_z.ptr, 0o700);
+                }
+                const console_state: ?[:0]const u8 = if (rt_dir) |rt|
+                    try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/kde-console-restore.json" }, 0)
+                else
+                    null;
+                const binds_state: ?[:0]const u8 = if (rt_dir) |rt|
+                    try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/kde-alt-drag" }, 0)
+                else
+                    null;
+                const kbd_state: ?[:0]const u8 = if (rt_dir) |rt|
+                    try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/kde-kbd-restore" }, 0)
+                else
+                    null;
+                const repeat_state: ?[:0]const u8 = if (rt_dir) |rt|
+                    try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/omastation/kde-repeat-restore" }, 0)
+                else
+                    null;
+
+                var startup_bus: ?kde.dbus.Bus = blk: {
+                    const b = if (kde_cfg.dbus_address) |addr|
+                        kde.dbus.Bus.openAddress(addr)
+                    else
+                        kde.dbus.Bus.openUser();
+                    break :blk b catch |err| {
+                        log.warn("KDE startup D-Bus unavailable ({t}); skipping stale config recovery and lock-at-start", .{err});
+                        break :blk null;
+                    };
+                };
+                defer if (startup_bus) |*b| b.deinit();
+                const bus_ptr: ?*kde.dbus.Bus = if (startup_bus) |*b| b else null;
+
+                if (binds_state) |bp| {
+                    if (kde.altdrag.defaultKwinrcPath(gpa)) |kp| {
+                        defer gpa.free(kp);
+                        if (kde.altdrag.removeStale(gpa, kp, bp, bus_ptr)) {
+                            log.info("restored stale KDE alt-drag setting from {s}", .{bp});
+                        }
+                    } else |_| {}
+                }
+                if (kbd_state) |bp| {
+                    if (kde.keyboard.defaultKxkbrcPath(gpa)) |kp| {
+                        defer gpa.free(kp);
+                        if (kde.keyboard.removeStale(gpa, kp, bp, bus_ptr)) {
+                            log.info("restored stale KDE keyboard layout from {s}", .{bp});
+                        }
+                    } else |_| {}
+                }
+                if (repeat_state) |bp| {
+                    if (kde.keyboard.defaultKcminputrcPath(gpa)) |kp| {
+                        defer gpa.free(kp);
+                        if (kde.keyboard.removeStaleRepeat(gpa, kp, bp, bus_ptr)) {
+                            log.info("restored stale KDE key repeat setting from {s}", .{bp});
+                        }
+                    } else |_| {}
+                }
+
+                if (bus_ptr) |b| {
+                    switch (kde.desktop.ensureKWinPlugin(b)) {
+                        .active => log.info("KWin plugin 'omastation' active (protected windows + system bell enabled)", .{}),
+                        .unavailable => log.info("optional KWin plugin 'omastation' not loaded (core KDE works without it; build with /usr/lib/omastation/omastation-kwin-plugin-build)", .{}),
+                    }
+                }
+
+                if (o.headless_lock or o.lock_at_start) {
+                    if (bus_ptr) |b| {
+                        const should_lock = o.lock_at_start or kdeIsHeadless(gpa, kde_cfg.wayland_display);
+                        _ = kde.lock.lockAtStart(b, lock_cmd, should_lock);
+                    }
+                }
+
+                log.info("desktop backend: KDE Plasma Wayland", .{});
+                desktop_cfg = .{
+                    .backend = .{ .kde = kde_cfg },
+                    .seat = &seat,
+                    .lock_command = lock_cmd,
+                    .helper_socket = o.helper_socket,
+                    .require_fence = o.require_fence,
+                    .reconnect_grace_ms = o.reconnect_grace_s * 1000,
+                    .alt_drag = o.alt_drag,
+                    .binds_state_path = binds_state,
+                    .console_state_path = console_state,
+                    .kbd_state_path = kbd_state,
+                    .repeat_state_path = repeat_state,
+                    .capture_backend = o.capture_backend,
+                    .cursor = o.cursor,
+                    .gpu_capture = o.gpu_capture,
+                };
+            },
+        }
         if (o.allow_tls) log.warn("--desktop ignores --insecure-allow-tls: desktop sessions require NLA", .{});
         // Client drives: mounted in the runtime directory, linked from the home directory.
         o.features.drives_runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR");
@@ -496,6 +619,7 @@ fn parseOptions(arena: std.mem.Allocator, args: []const [:0]const u8, first: usi
             i += 1;
         } else if (std.mem.eql(u8, a, "--pam-service")) {
             o.pam_service = val;
+            o.pam_service_set = true;
             i += 1;
         } else if (std.mem.eql(u8, a, "--user")) {
             o.user = val;
@@ -512,8 +636,12 @@ fn parseOptions(arena: std.mem.Allocator, args: []const [:0]const u8, first: usi
             o.allow_tls = true;
         } else if (std.mem.eql(u8, a, "--desktop")) {
             o.desktop = true;
+        } else if (std.mem.eql(u8, a, "--backend")) {
+            o.backend = std.meta.stringToEnum(omastation.session.backend.Kind, val) orelse return fail("bad --backend");
+            i += 1;
         } else if (std.mem.eql(u8, a, "--lock-command")) {
             o.lock_command = val;
+            o.lock_command_set = true;
             i += 1;
         } else if (std.mem.eql(u8, a, "--helper-socket")) {
             o.helper_socket = val;
@@ -767,6 +895,54 @@ fn readSmall(arena: std.mem.Allocator, path: []const u8) ![]u8 {
     return buf[0..@intCast(n)];
 }
 
+fn kdeIsHeadless(gpa: std.mem.Allocator, display: ?[]const u8) bool {
+    const cl = omastation.wl.Client.connect(gpa, .{ .display = display }) catch return false;
+    defer cl.deinit();
+    const mgr = omastation.session.kde.outputs.Manager.init(gpa, cl) catch return false;
+    defer mgr.deinit();
+    var tmp = std.heap.ArenaAllocator.init(gpa);
+    defer tmp.deinit();
+    const devs = mgr.activeDevices(tmp.allocator()) catch return false;
+    for (devs) |dev| {
+        if (omastation.session.kde.outputs.isPhysicalOutput(dev.name()) and dev.enabled) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn kdeRecoverOutputs(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    explicit_path: ?[:0]const u8,
+) !void {
+    const kde_outputs = omastation.session.kde.outputs;
+    const state_path: [:0]const u8 = explicit_path orelse blk: {
+        const rt = env.get("XDG_RUNTIME_DIR") orelse return error.NoRuntimeDir;
+        if (rt.len == 0) return error.NoRuntimeDir;
+        break :blk try std.mem.concatWithSentinel(arena, u8, &.{ rt, "/", kde_outputs.default_restore_rel }, 0);
+    };
+
+    const snap = (try kde_outputs.RestoreSnapshot.readFile(arena, state_path)) orelse return;
+    const client = try omastation.wl.Client.connect(gpa, .{ .display = env.get("WAYLAND_DISPLAY") });
+    defer client.deinit();
+    const mgr = try kde_outputs.Manager.init(gpa, client);
+    defer mgr.deinit();
+
+    const devs = try mgr.activeDevices(arena);
+    const changes = try kde_outputs.planRestoreConfig(arena, devs, snap);
+    if (changes.len > 0) {
+        const res = try mgr.applyConfig(changes, kde_outputs.default_timeout_ms);
+        if (!res.applied) {
+            log.err("kde-recover-outputs: KWin rejected restore config: {s} (timeout={})", .{ res.failureReason(), res.timed_out });
+            return error.RestoreFailed;
+        }
+    }
+    kde_outputs.RestoreSnapshot.removeFile(state_path);
+    log.info("kde-recover-outputs: restored physical outputs from {s}", .{state_path});
+}
+
 fn fenceList(arena: std.mem.Allocator) !void {
     const fence = omastation.session.fence;
     var i: usize = 0;
@@ -874,6 +1050,23 @@ fn configDir(arena: std.mem.Allocator, env: *std.process.Environ.Map) ![:0]const
     return std.mem.concatWithSentinel(arena, u8, &.{ home, "/.config/omastation" }, 0);
 }
 
+const PamResolution = struct {
+    service: [:0]const u8,
+    fell_back_to_remote: bool = false,
+};
+
+fn resolvePamService(explicit: ?[:0]const u8, pam_dir: []const u8) PamResolution {
+    if (explicit) |svc| return .{ .service = svc };
+    var buf: [256]u8 = undefined;
+    if (std.fmt.bufPrintSentinel(&buf, "{s}/system-remote-login", .{pam_dir}, 0)) |p| {
+        if (c.access(p.ptr, c.F_OK) == 0) return .{ .service = "system-remote-login" };
+    } else |_| {}
+    if (std.fmt.bufPrintSentinel(&buf, "{s}/remote", .{pam_dir}, 0)) |p| {
+        if (c.access(p.ptr, c.F_OK) == 0) return .{ .service = "remote", .fell_back_to_remote = true };
+    } else |_| {}
+    return .{ .service = "system-remote-login" };
+}
+
 fn fail(msg: []const u8) error{InvalidArguments} {
     std.debug.print("omastation: {s}\n{s}", .{ msg, usage });
     return error.InvalidArguments;
@@ -909,20 +1102,39 @@ test "--h264-encoder picks who codes H.264, and --codecs all keeps it" {
     try std.testing.expectError(error.InvalidArguments, parseOptions(arena_state.allocator(), &.{ "omastation", "--h264-encoder", "nvenc" }, 1, &o));
 }
 
+test "--backend selects auto, hyprland, or kde and rejects unknown values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var o = Options{};
+    try std.testing.expectEqual(omastation.session.backend.Kind.auto, o.backend);
+    try std.testing.expectEqual(Parsed.run, try parseOptions(arena_state.allocator(), &.{ "omastation", "--backend", "hyprland" }, 1, &o));
+    try std.testing.expectEqual(omastation.session.backend.Kind.hyprland, o.backend);
+    try std.testing.expectEqual(Parsed.run, try parseOptions(arena_state.allocator(), &.{ "omastation", "--backend", "kde", "--port", "3392" }, 1, &o));
+    try std.testing.expectEqual(omastation.session.backend.Kind.kde, o.backend);
+    try std.testing.expectEqual(@as(u16, 3392), o.port);
+    try std.testing.expectEqual(Parsed.run, try parseOptions(arena_state.allocator(), &.{ "omastation", "--backend", "auto" }, 1, &o));
+    try std.testing.expectEqual(omastation.session.backend.Kind.auto, o.backend);
+    try std.testing.expectError(error.InvalidArguments, parseOptions(arena_state.allocator(), &.{ "omastation", "--backend", "sway" }, 1, &o));
+    try std.testing.expect(!o.lock_command_set);
+    try std.testing.expectEqual(Parsed.run, try parseOptions(arena_state.allocator(), &.{ "omastation", "--lock-command", "custom-lock" }, 1, &o));
+    try std.testing.expect(o.lock_command_set);
+    try std.testing.expectEqualStrings("custom-lock", o.lock_command);
+}
+
 test "every option the usage text shows with a value consumes it" {
     // An option in the usage text without a sample here fails the test.
     const samples = [_]struct { []const u8, [:0]const u8 }{
-        .{ "--port", "3391" },              .{ "--cert", "/c" },                   .{ "--key", "/k" },
-        .{ "--credentials", "/x" },         .{ "--pam-service", "login" },         .{ "--user", "u" },
-        .{ "--lock-command", "true" },      .{ "--helper-socket", "/h" },          .{ "--reconnect-grace", "5" },
-        .{ "--alt-drag", "on" },            .{ "--heartbeat", "5" },               .{ "--hyprland-plugin", "none" },
-        .{ "--frame-interval", "31" },      .{ "--capture-backend", "wlr" },       .{ "--echo", "100" },
-        .{ "--codecs", "all" },             .{ "--lossy-motion", "auto" },         .{ "--bulk", "rdp61" },
-        .{ "--audio-quality", "dynamic" },  .{ "--audio-max-bandwidth", "22201" }, .{ "--remoteapp-launcher", "a --" },
-        .{ "--udp-version", "3" },          .{ "--mic-buffer-max", "300" },        .{ "--touch", "auto" },
-        .{ "--log-level", "info" },         .{ "--flight-record", "off" },         .{ "--test-video", "640x360" },
-        .{ "--test-scene", "scroll_busy" }, .{ "--cursor", "auto" },               .{ "--gpu", "renderD129" },
-        .{ "--h264-encoder", "software" },  .{ "--test-capture", "RDP-1" },
+        .{ "--port", "3391" },               .{ "--cert", "/c" },                .{ "--key", "/k" },
+        .{ "--credentials", "/x" },          .{ "--pam-service", "login" },      .{ "--user", "u" },
+        .{ "--backend", "kde" },             .{ "--lock-command", "true" },      .{ "--helper-socket", "/h" },
+        .{ "--reconnect-grace", "5" },       .{ "--alt-drag", "on" },            .{ "--heartbeat", "5" },
+        .{ "--hyprland-plugin", "none" },    .{ "--frame-interval", "31" },      .{ "--capture-backend", "wlr" },
+        .{ "--echo", "100" },                .{ "--codecs", "all" },             .{ "--lossy-motion", "auto" },
+        .{ "--bulk", "rdp61" },              .{ "--audio-quality", "dynamic" },  .{ "--audio-max-bandwidth", "22201" },
+        .{ "--remoteapp-launcher", "a --" }, .{ "--udp-version", "3" },          .{ "--mic-buffer-max", "300" },
+        .{ "--touch", "auto" },              .{ "--log-level", "info" },         .{ "--flight-record", "off" },
+        .{ "--test-video", "640x360" },      .{ "--test-scene", "scroll_busy" }, .{ "--cursor", "auto" },
+        .{ "--gpu", "renderD129" },          .{ "--h264-encoder", "software" },  .{ "--test-capture", "RDP-1" },
     };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -949,4 +1161,71 @@ test "every option the usage text shows with a value consumes it" {
         std.debug.print("{s} is not in the usage text\n", .{s[0]});
         return error.TestUnexpectedResult;
     };
+}
+
+test "kde-recover-outputs exits cleanly when state file does not exist" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try kdeRecoverOutputs(std.testing.allocator, arena_state.allocator(), &env, "/tmp/omastation-nonexistent-kde-restore-test.json");
+}
+
+test "resolvePamService falls back to remote when system-remote-login is absent" {
+    var tmp_dir_buf: [128]u8 = undefined;
+    const pid = c.getpid();
+    const base_z = try std.fmt.bufPrintSentinel(&tmp_dir_buf, "/tmp/omastation-pam-test-{d}", .{pid}, 0);
+    _ = c.mkdir(base_z.ptr, 0o700);
+    defer _ = c.rmdir(base_z.ptr);
+
+    var srl_buf: [160]u8 = undefined;
+    var rem_buf: [160]u8 = undefined;
+    const srl_z = try std.fmt.bufPrintSentinel(&srl_buf, "{s}/system-remote-login", .{base_z}, 0);
+    const rem_z = try std.fmt.bufPrintSentinel(&rem_buf, "{s}/remote", .{base_z}, 0);
+    _ = c.unlink(srl_z.ptr);
+    _ = c.unlink(rem_z.ptr);
+    defer {
+        _ = c.unlink(srl_z.ptr);
+        _ = c.unlink(rem_z.ptr);
+    }
+
+    {
+        const r = resolvePamService(null, base_z);
+        try std.testing.expectEqualStrings("system-remote-login", r.service);
+        try std.testing.expect(!r.fell_back_to_remote);
+    }
+
+    {
+        const fd = c.open(rem_z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+        try std.testing.expect(fd >= 0);
+        _ = c.close(fd);
+
+        const r = resolvePamService(null, base_z);
+        try std.testing.expectEqualStrings("remote", r.service);
+        try std.testing.expect(r.fell_back_to_remote);
+
+        const exp = resolvePamService("custom-svc", base_z);
+        try std.testing.expectEqualStrings("custom-svc", exp.service);
+        try std.testing.expect(!exp.fell_back_to_remote);
+    }
+
+    {
+        const fd = c.open(srl_z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+        try std.testing.expect(fd >= 0);
+        _ = c.close(fd);
+
+        const r = resolvePamService(null, base_z);
+        try std.testing.expectEqualStrings("system-remote-login", r.service);
+        try std.testing.expect(!r.fell_back_to_remote);
+    }
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        var o = Options{};
+        try std.testing.expect(!o.pam_service_set);
+        try std.testing.expectEqual(Parsed.run, try parseOptions(arena_state.allocator(), &.{ "omastation", "--pam-service", "login" }, 1, &o));
+        try std.testing.expect(o.pam_service_set);
+        try std.testing.expectEqualStrings("login", o.pam_service);
+    }
 }

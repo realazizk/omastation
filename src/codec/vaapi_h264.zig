@@ -261,16 +261,28 @@ pub const Encoder = struct {
         self.* = undefined;
     }
 
-    /// Recreate everything for a new size (contexts are size-bound).
     pub fn resize(self: *Encoder, new_width: u32, new_height: u32) Error!void {
         var opts = self.opts;
         opts.width = new_width;
         opts.height = new_height;
         opts.bitrate = self.bitrate;
+        const geo = if (opts.avc444) |ver| blk: {
+            const vs = avc444.viewSize(ver, opts.width, opts.height) catch return error.BadDimension;
+            break :blk try bs.Geometry.init(vs.width, vs.height, false);
+        } else try bs.Geometry.init(opts.width, opts.height, opts.crop);
         const gpa = self.gpa;
-        const next = try Encoder.init(gpa, opts);
-        self.deinit();
+        const dev: Device = .{ .fd = self.fd, .dpy = self.dpy, .name = self.node };
+        var next = fresh(gpa, opts, geo, dev);
+        errdefer next.hdr.deinit(gpa);
+        errdefer next.releaseVa();
+        try next.setup();
+        self.releaseVa();
+        self.hdr.deinit(gpa);
         self.* = next;
+        log.debug("{s} ({s}): resized to {d}x{d} (coded {d}x{d}) {t} level {d}, {t} {d} kbit/s, conversion {t}", .{
+            self.node,    self.vendor,        opts.width,        opts.height,         geo.codedWidth(),     geo.codedHeight(),
+            opts.profile, self.sps.level_idc, opts.rate_control, opts.bitrate / 1000, self.opts.conversion,
+        });
     }
 
     /// Change the target bitrate; applied from the next frame (no IDR).
@@ -1434,7 +1446,13 @@ test "GPU: 1080p main profile CQP and resize" {
     try testing.expectEqual(@as(u32, 68), au.sps.?.height_mbs);
     try testing.expectEqual(@as(u8, 30), fi.avg_qp);
 
+    const prev_fd = enc.fd;
+    const prev_dpy = enc.dpy;
+    const prev_instance = enc.instance;
     try enc.resize(1280, 800);
+    try testing.expectEqual(prev_fd, enc.fd);
+    try testing.expectEqual(prev_dpy, enc.dpy);
+    try testing.expect(enc.instance != prev_instance);
     out.clearRetainingCapacity();
     fi = try enc.encode(pixels, 1280 * 4, false, &out);
     try testing.expect(fi.idr);
@@ -1442,6 +1460,13 @@ test "GPU: 1080p main profile CQP and resize" {
     try testing.expectEqual(@as(u32, 1280), au2.sps.?.width);
     try testing.expectEqual(@as(u32, 800), au2.sps.?.height);
     try testing.expect(!au2.sps.?.timing_info);
+
+    try testing.expectError(error.Unsupported, enc.resize(16384, 16384));
+    try testing.expectEqual(@as(u32, 1280), enc.width());
+    try testing.expectEqual(prev_dpy, enc.dpy);
+    out.clearRetainingCapacity();
+    fi = try enc.encode(pixels, 1280 * 4, false, &out);
+    try testing.expect(!fi.idr and fi.size > 0);
 }
 
 test "GPU: AVC444 views in one stream, same-view references, LC 1 / LC 2, IDR codes both views" {

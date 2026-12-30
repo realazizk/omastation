@@ -1,0 +1,11 @@
+# The plugin is built for one KWin build: rebuild it on every KWin install.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = kwin
+
+[Action]
+Description = Building omastation's KWin plugin for the installed KWin...
+When = PostTransaction
+Exec = /usr/lib/omastation/omastation-kwin-plugin-build

@@ -118,9 +118,13 @@ pub const ClientData = struct {
     /// Negotiated as a Windows server does: 32 bpp for a graphics pipeline client that supports it
     /// (Windows clients reject GFX below 32), else the request stepped down (MS-RDPBCGR 2.2.1.3.2).
     pub fn sessionColorDepth(d: *const ClientData) u16 {
+        return d.sessionColorDepthFor(true);
+    }
+
+    pub fn sessionColorDepthFor(d: *const ClientData, allow_gfx: bool) u16 {
         const s = d.supported_color_depths;
         if (s != 0) {
-            if (d.early_caps.support_dynvc_gfx_protocol and s & 0x0008 != 0) return 32; // RNS_UD_32BPP_SUPPORT
+            if (allow_gfx and d.early_caps.support_dynvc_gfx_protocol and s & 0x0008 != 0) return 32;
             var want: u16 = switch (d.high_color_depth) {
                 15, 16, 24, 32 => d.high_color_depth,
                 else => 16,
@@ -494,4 +498,12 @@ test "session color depth: 32 with the graphics pipeline, else the request stepp
     d.supported_color_depths = 0x0001 | 0x0002;
     d.high_color_depth = 15;
     try std.testing.expectEqual(@as(u16, 16), d.sessionColorDepth());
+    d.early_caps.support_dynvc_gfx_protocol = true;
+    d.early_caps.want_32bpp_session = false;
+    d.supported_color_depths = 0x000F;
+    d.high_color_depth = 24;
+    try std.testing.expectEqual(@as(u16, 32), d.sessionColorDepthFor(true));
+    try std.testing.expectEqual(@as(u16, 24), d.sessionColorDepthFor(false));
+    d.early_caps.want_32bpp_session = true;
+    try std.testing.expectEqual(@as(u16, 32), d.sessionColorDepthFor(false));
 }

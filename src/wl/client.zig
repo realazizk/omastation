@@ -23,6 +23,29 @@ pub const Global = struct {
     version: u32,
 };
 
+pub const RegistryListener = struct {
+    ctx: *anyopaque,
+    on_global: *const fn (ctx: *anyopaque, g: Global) Error!void,
+    on_remove: *const fn (ctx: *anyopaque, name: u32) void,
+
+    pub fn init(
+        comptime T: type,
+        ctx: *T,
+        comptime on_global_fn: fn (*T, Global) Error!void,
+        comptime on_remove_fn: fn (*T, u32) void,
+    ) RegistryListener {
+        const Thunk = struct {
+            fn onGlobal(p: *anyopaque, g: Global) Error!void {
+                return on_global_fn(@ptrCast(@alignCast(p)), g);
+            }
+            fn onRemove(p: *anyopaque, name: u32) void {
+                on_remove_fn(@ptrCast(@alignCast(p)), name);
+            }
+        };
+        return .{ .ctx = ctx, .on_global = Thunk.onGlobal, .on_remove = Thunk.onRemove };
+    }
+};
+
 pub const Output = struct {
     client: *Client,
     global_name: u32,
@@ -112,6 +135,12 @@ pub const Client = struct {
     virtual_pointer_manager: ?P.ZwlrVirtualPointerManagerV1 = null,
     data_control_manager: ?P.ExtDataControlManagerV1 = null,
 
+    kde_screencast: ?P.ZkdeScreencastUnstableV1 = null,
+    kde_output_management: ?P.KdeOutputManagementV2 = null,
+    kde_dpms_manager: ?P.OrgKdeKwinDpmsManager = null,
+    kde_keystate: ?P.OrgKdeKwinKeystate = null,
+    registry_listener: ?RegistryListener = null,
+
     pub fn connect(gpa: std.mem.Allocator, opts: Options) Error!*Client {
         return initConn(gpa, try wire.Connection.connect(gpa, opts.display), opts);
     }
@@ -159,6 +188,8 @@ pub const Client = struct {
         if (client.screencopy) |m| m.destroy(conn) catch {};
         if (client.virtual_pointer_manager) |m| m.destroy(conn) catch {};
         if (client.data_control_manager) |m| m.destroy(conn) catch {};
+        if (client.kde_screencast) |m| m.destroy(conn) catch {};
+        if (client.kde_keystate) |k| if (conn.version(k.id) >= 4) k.destroy(conn) catch {};
         if (client.shm) |s| if (conn.version(s.id) >= 2) s.release(conn) catch {};
         conn.flush() catch {};
         client.output_list.deinit(client.gpa);
@@ -204,6 +235,33 @@ pub const Client = struct {
     pub fn hasGlobal(client: *const Client, iface: P.Interface) ?Global {
         for (client.globals.items) |g| if (g.interface == iface) return g;
         return null;
+    }
+
+    pub fn setRegistryListener(client: *Client, listener: ?RegistryListener) void {
+        client.registry_listener = listener;
+    }
+
+    pub fn bindGlobal(client: *Client, comptime T: type, min_version: u32, max_version: u32) Error!?T {
+        for (client.globals.items) |g| {
+            if (g.interface != T.interface) continue;
+            if (g.version < min_version) continue;
+            const ver = bindVersion(g.version, @min(max_version, T.version));
+            return try client.registry.bind(client.conn, g.name, T, ver);
+        }
+        return null;
+    }
+
+    pub fn bindGlobalName(
+        client: *Client,
+        global_name: u32,
+        comptime T: type,
+        advertised_version: u32,
+        min_version: u32,
+        max_version: u32,
+    ) Error!?T {
+        if (advertised_version < min_version) return null;
+        const ver = bindVersion(advertised_version, @min(max_version, T.version));
+        return try client.registry.bind(client.conn, global_name, T, ver);
     }
 
     pub fn hasShmFormat(client: *const Client, format: P.WlShm.Format) bool {
@@ -277,7 +335,22 @@ pub const Client = struct {
                     .ext_data_control_manager_v1 => if (client.data_control_manager == null) {
                         client.data_control_manager = try reg.bind(conn, g.name, P.ExtDataControlManagerV1, 1);
                     },
+                    .zkde_screencast_unstable_v1 => if (client.kde_screencast == null) {
+                        client.kde_screencast = try reg.bind(conn, g.name, P.ZkdeScreencastUnstableV1, bindVersion(g.version, P.ZkdeScreencastUnstableV1.version));
+                    },
+                    .kde_output_management_v2 => if (client.kde_output_management == null) {
+                        client.kde_output_management = try reg.bind(conn, g.name, P.KdeOutputManagementV2, bindVersion(g.version, P.KdeOutputManagementV2.version));
+                    },
+                    .org_kde_kwin_dpms_manager => if (client.kde_dpms_manager == null) {
+                        client.kde_dpms_manager = try reg.bind(conn, g.name, P.OrgKdeKwinDpmsManager, bindVersion(g.version, P.OrgKdeKwinDpmsManager.version));
+                    },
+                    .org_kde_kwin_keystate => if (client.kde_keystate == null) {
+                        client.kde_keystate = try reg.bind(conn, g.name, P.OrgKdeKwinKeystate, bindVersion(g.version, P.OrgKdeKwinKeystate.version));
+                    },
                     else => {},
+                }
+                if (client.registry_listener) |l| {
+                    try l.on_global(l.ctx, .{ .name = g.name, .interface = iface, .version = g.version });
                 }
             },
             .global_remove => |r| {
@@ -296,6 +369,9 @@ pub const Client = struct {
                     // The seat went away; input/cursor objects tied to it die.
                     client.seat = null;
                     client.pointer = null;
+                }
+                if (client.registry_listener) |l| {
+                    l.on_remove(l.ctx, r.name);
                 }
             },
         }

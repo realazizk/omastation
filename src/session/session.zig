@@ -1,6 +1,10 @@
 //! Desktop session integration: Hyprland outputs, console fencing, locking, clipboard, RemoteApp.
 
+pub const types = @import("types.zig");
+pub const backend = @import("backend.zig");
 pub const hypr = @import("hypr.zig");
+pub const hypr_desktop = @import("hypr_desktop.zig");
+pub const kde = @import("kde/kde.zig");
 pub const console = @import("console.zig");
 pub const fence = @import("fence.zig");
 pub const fence_daemon = @import("fence_daemon.zig");

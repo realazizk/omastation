@@ -1,16 +1,30 @@
-# The plugin is built for one Hyprland build: the packaged one was built against the build
-# machine's, so build it again for this machine's (as omastation-plugin.hook does on updates).
 _plugin() {
+  [ -x /usr/bin/Hyprland ] && [ -d /usr/include/hyprland ] || return 0
+  command -v pkg-config >/dev/null 2>&1 && pkg-config --exists hyprland || return 0
   /usr/lib/omastation/omastation-plugin-build ||
     echo "omastation: the Hyprland plugin did not build; retry with /usr/lib/omastation/omastation-plugin-build" >&2
 }
 
+_kwin_plugin() {
+  [ -x /usr/bin/kwin_wayland ] && [ -f /usr/include/kwin/plugin.h ] && [ -f /usr/include/kwin/config-kwin.h ] || return 0
+  command -v pkg-config >/dev/null 2>&1 && pkg-config --exists Qt6Core Qt6DBus Qt6Gui || return 0
+  /usr/lib/omastation/omastation-kwin-plugin-build ||
+    echo "omastation: the KWin plugin did not build; retry with /usr/lib/omastation/omastation-kwin-plugin-build" >&2
+}
+
 post_install() {
   _plugin
+  _kwin_plugin
   echo "omastation: to set it up, see https://github.com/realazizk/omastation#get-started"
 }
 
 post_upgrade() {
   _plugin
-  echo "omastation: restart omastation.service (and omastation-helper@<uid>.service) to load the new binary and plugin"
+  _kwin_plugin
+  echo "omastation: restart omastation.service (and omastation-helper@<uid>.service) to load the new binary"
+}
+
+post_remove() {
+  rm -f /usr/lib/omastation/omastation-plugin.so
+  rm -f /usr/lib/qt6/plugins/kwin/plugins/omastation.so
 }

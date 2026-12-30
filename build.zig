@@ -1,9 +1,9 @@
 const std = @import("std");
 
-pub const system_libs = [_][]const u8{ "ssl", "crypto", "pam", "va", "va-drm", "gbm", "vulkan", "xkbcommon", "opus", "fdk-aac", "gsm", "fuse3", "pipewire-0.3" };
+pub const system_libs = [_][]const u8{ "ssl", "crypto", "pam", "va", "va-drm", "gbm", "vulkan", "xkbcommon", "opus", "fdk-aac", "gsm", "fuse3", "pipewire-0.3", "libsystemd", "ei" };
 
 // For translate-c: headers outside /usr/include.
-const system_include_dirs = [_][]const u8{ "/usr/include/pipewire-0.3", "/usr/include/spa-0.2" };
+const system_include_dirs = [_][]const u8{ "/usr/include/pipewire-0.3", "/usr/include/spa-0.2", "/usr/include/libei-1.0" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -129,6 +129,26 @@ pub fn build(b: *std.Build) void {
     for (system_libs) |l| nestedtest.root_module.linkSystemLibrary(l, .{});
     b.step("test-nested", "Fit floating windows on a nested headless Hyprland (needs Hyprland, Quickshell, a Wayland session)").dependOn(&b.addRunArtifact(nestedtest).step);
 
+    const kde_nestedtest = b.addExecutable(.{
+        .name = "omastation-kde-nestedtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kde_nestedtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "omastation", .module = lib_mod },
+                .{ .name = "c", .module = c_mod },
+            },
+        }),
+    });
+    for (system_libs) |l| kde_nestedtest.root_module.linkSystemLibrary(l, .{});
+    const run_kde_nested = b.addRunArtifact(kde_nestedtest);
+    run_kde_nested.addPassthruArgs();
+    const kde_nested_step = b.step("test-kde-nested", "Run KDE Plasma Wayland (KWin) live integration tests");
+    kde_nested_step.dependOn(&b.addInstallArtifact(kde_nestedtest, .{}).step);
+    kde_nested_step.dependOn(&run_kde_nested.step);
+
     const test_filters = b.option([]const []const u8, "test-filter", "unit tests: only those whose name contains this") orelse &.{};
     const lib_tests = b.addTest(.{ .root_module = lib_mod, .filters = test_filters });
     const test_step = b.step("test", "Run unit tests");
@@ -146,6 +166,11 @@ const wl_protocol_xmls = [_][]const u8{
     "protocols/wlr-screencopy-unstable-v1.xml",
     "protocols/wlr-virtual-pointer-unstable-v1.xml",
     "protocols/virtual-keyboard-unstable-v1.xml",
+    "protocols/zkde-screencast-unstable-v1.xml",
+    "protocols/kde-output-device-v2.xml",
+    "protocols/kde-output-management-v2.xml",
+    "protocols/dpms.xml",
+    "protocols/keystate.xml",
 };
 
 fn addWaylandProtocols(b: *std.Build) *std.Build.Module {
