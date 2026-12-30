@@ -6,6 +6,7 @@
 //! switches that output's capture to shm, logged once.
 
 const std = @import("std");
+const c = @import("c");
 const wl = @import("../wl/wl.zig");
 const gbm = @import("gbm.zig");
 const vk = @import("vk.zig");
@@ -32,6 +33,9 @@ pub const Shared = struct {
     dev_tried: bool = false,
     /// Why there is no device (fallback messages).
     dev_why: vk.Why = .{},
+    fallback_dev: u64 = 0,
+    fallback_node_buf: [32]u8 = undefined,
+    fallback_node_len: usize = 0,
 
     pub fn create(gpa: std.mem.Allocator) !*Shared {
         const s = try gpa.create(Shared);
@@ -56,16 +60,50 @@ pub const Shared = struct {
         return o;
     }
 
+    fn activeDev(s: *const Shared) u64 {
+        if (s.gbm.devices.items.len > 0) return s.gbm.devices.items[0].dev;
+        return s.fallback_dev;
+    }
+
+    fn activeNode(s: *const Shared) []const u8 {
+        if (s.gbm.devices.items.len > 0) return s.gbm.node();
+        return s.fallback_node_buf[0..s.fallback_node_len];
+    }
+
     fn device(s: *Shared) ?*vk.Device {
         if (s.dev) |*d| return d;
         if (s.dev_tried) return null;
         s.dev_tried = true;
-        const devt = if (s.gbm.devices.items.len > 0) s.gbm.devices.items[0].dev else return null;
-        s.dev = vk.Device.open(devt, &s.dev_why) catch |e| {
-            if (s.dev_why.len == 0) s.dev_why.set("{t}", .{e});
-            return null;
-        };
-        return &s.dev.?;
+        if (s.gbm.devices.items.len > 0) {
+            const devt = s.gbm.devices.items[0].dev;
+            s.dev = vk.Device.open(devt, &s.dev_why) catch |e| {
+                if (s.dev_why.len == 0) s.dev_why.set("{t}", .{e});
+                return null;
+            };
+            return &s.dev.?;
+        }
+        var found_node = false;
+        var minor: u32 = 128;
+        while (minor < 144) : (minor += 1) {
+            var path_buf: [32]u8 = undefined;
+            const path = std.fmt.bufPrintSentinel(&path_buf, "/dev/dri/renderD{d}", .{minor}, 0) catch continue;
+            var st: c.struct_stat = undefined;
+            if (c.stat(path.ptr, &st) != 0) continue;
+            found_node = true;
+            const devt: u64 = @intCast(st.st_rdev);
+            s.fallback_dev = devt;
+            s.fallback_node_len = @min(path.len, s.fallback_node_buf.len);
+            @memcpy(s.fallback_node_buf[0..s.fallback_node_len], path[0..s.fallback_node_len]);
+            s.dev_why = .{};
+            const dev = vk.Device.open(devt, &s.dev_why) catch |e| {
+                if (s.dev_why.len == 0) s.dev_why.set("{t}", .{e});
+                continue;
+            };
+            s.dev = dev;
+            return &s.dev.?;
+        }
+        if (!found_node and s.dev_why.len == 0) s.dev_why.set("no /dev/dri/renderD* device", .{});
+        return null;
     }
 };
 
@@ -313,7 +351,12 @@ pub const Output = struct {
         enc.freshener = .{ .ctx = h, .func = ShadowHook.freshen };
     }
 
+    pub fn handle(o: *Output, cap: anytype) Handle {
+        return .{ .out = o, .cap = Capture.init(cap) };
+    }
+
     fn unwritten(o: *const Output, px: []const u8, stride: usize, w: u32, h: u32) bool {
+        if (o.shared.gbm.devices.items.len == 0) return false;
         return unwrittenPixels(o.shared.gbm.marked, px, stride, w, h);
     }
 
@@ -347,8 +390,8 @@ pub const Output = struct {
         }
         const dev = o.shared.device() orelse {
             var drv: [64]u8 = undefined;
-            const devt = if (o.shared.gbm.devices.items.len > 0) o.shared.gbm.devices.items[0].dev else 0;
-            o.fallBack(cap, enc, "no Vulkan compute for {s} ({s}): {s}", .{ o.shared.gbm.node(), gbm.driverName(devt, &drv), o.shared.dev_why.text() });
+            const devt = o.shared.activeDev();
+            o.fallBack(cap, enc, "no Vulkan compute for {s} ({s}): {s}", .{ o.shared.activeNode(), gbm.driverName(devt, &drv), o.shared.dev_why.text() });
             return null;
         };
         if (o.td == null) o.td = tilediff.TileDiff.create(o.shared.gpa, dev) catch |e| {
@@ -431,12 +474,12 @@ pub const Output = struct {
         if (!cap.pin(f.slot)) td.forget();
         if (o.frames == 0) {
             var drv: [64]u8 = undefined;
-            const devt = if (o.shared.gbm.devices.items.len > 0) o.shared.gbm.devices.items[0].dev else 0;
+            const devt = o.shared.activeDev();
             var mod_buf: [24]u8 = undefined;
             const modifier = if (bo.modifier == 0) "LINEAR" else std.fmt.bufPrint(&mod_buf, "0x{x}", .{bo.modifier}) catch "?";
             var pb: [32]u8 = undefined;
             log.info("{s}GPU capture: {d}x{d} dmabufs {s} {s} from {s} ({s}), diffed with Vulkan on {s}", .{
-                o.prefix(&pb), bo.width, bo.height, std.mem.asBytes(&bo.format), modifier, o.shared.gbm.node(), gbm.driverName(devt, &drv), dev.name(),
+                o.prefix(&pb), bo.width, bo.height, std.mem.asBytes(&bo.format), modifier, o.shared.activeNode(), gbm.driverName(devt, &drv), dev.name(),
             });
         }
         o.frames += 1;
@@ -477,10 +520,50 @@ pub const Hint = union(enum) {
     region: struct { left: u32, top: u32, right: u32, bottom: u32 },
 };
 
+pub const Capture = struct {
+    ctx: *anyopaque,
+    pinFn: *const fn (ctx: *anyopaque, slot: u8) bool,
+    unpinFn: *const fn (ctx: *anyopaque) void,
+    useShmFn: *const fn (ctx: *anyopaque) void,
+
+    pub fn init(cap: anytype) Capture {
+        const Ptr = @TypeOf(cap);
+        const info = @typeInfo(Ptr);
+        comptime std.debug.assert(info == .pointer and info.pointer.size == .one);
+        const gen = struct {
+            fn pin(ctx: *anyopaque, slot: u8) bool {
+                const self: Ptr = @ptrCast(@alignCast(ctx));
+                return self.pin(slot);
+            }
+            fn unpin(ctx: *anyopaque) void {
+                const self: Ptr = @ptrCast(@alignCast(ctx));
+                self.unpin();
+            }
+            fn useShm(ctx: *anyopaque) void {
+                const self: Ptr = @ptrCast(@alignCast(ctx));
+                self.useShm();
+            }
+        };
+        return .{ .ctx = @ptrCast(cap), .pinFn = gen.pin, .unpinFn = gen.unpin, .useShmFn = gen.useShm };
+    }
+
+    pub fn pin(self: Capture, slot: u8) bool {
+        return self.pinFn(self.ctx, slot);
+    }
+
+    pub fn unpin(self: Capture) void {
+        self.unpinFn(self.ctx);
+    }
+
+    pub fn useShm(self: Capture) void {
+        self.useShmFn(self.ctx);
+    }
+};
+
 /// A dmabuf frame's way to the GPU path: its output's state and capture.
 pub const Handle = struct {
     out: *Output,
-    cap: *wl.Capture,
+    cap: Capture,
 };
 
 // Equivalence with Encoder.diff: two encoders fed the same frames, one through diff, the other

@@ -10,7 +10,6 @@ const rfx = @import("../codec/rfx.zig");
 const nsc = @import("../codec/nsc.zig");
 const planar = @import("../codec/planar.zig");
 const interleaved = @import("../codec/interleaved.zig");
-const bulk_codec = @import("../codec/bulk.zig");
 const codec_policy = @import("codec_policy.zig");
 const adapt = @import("adapt.zig");
 const pacing = @import("pacing.zig");
@@ -36,8 +35,8 @@ pub const ack_stall_ms: i64 = 2000;
 /// TS_BITMAP_DATA.flags (MS-RDPBCGR 2.2.9.1.1.3.1.2.2).
 pub const bitmap_compression: u16 = 0x0001;
 pub const no_bitmap_compression_hdr: u16 = 0x0400;
-/// TS_SURFCMD_*_SURF_BITS header (8) + TS_BITMAP_DATA_EX header (12).
-pub const surface_bits_header_len: usize = 20;
+// TS_SURFCMD_SET/STREAM_SURF_BITS (10) + TS_BITMAP_DATA_EX (12)
+pub const surface_bits_header_len: usize = 22;
 /// Largest reassembled fast-path update sent, whatever the client allows.
 pub const max_update_len: usize = 4 * 1024 * 1024;
 
@@ -118,7 +117,6 @@ pub const State = struct {
     scratch: std.ArrayList(u8) = .empty,
     enc_buf: std.ArrayList(u8) = .empty,
     upd: std.ArrayList(u8) = .empty,
-    upd_rects: u16 = 0,
     /// Bitmap bytes of the current frame, against its byte budget.
     frame_bytes: usize = 0,
 
@@ -248,7 +246,6 @@ fn sendLosslessLeaving(c: *Conn, leftover: gfx_codecs.Leftover) conn_mod.Error!v
     const s = &c.ch.legacy;
     const p = policyOf(c);
     s.upd.clearRetainingCapacity();
-    s.upd_rects = 0;
     s.frame_bytes = 0;
     c.pacing.frameStarted(conn_mod.nowMs());
     const budget = c.frameBudget();
@@ -273,7 +270,6 @@ fn sendLosslessLeaving(c: *Conn, leftover: gfx_codecs.Leftover) conn_mod.Error!v
             }
         }
     }
-    try flushBitmaps(c);
     c.enc.markLossy(c.enc.rects.items, false);
     if (rest.items.len > 0) {
         switch (leftover) {
@@ -415,34 +411,17 @@ fn bitmapTile(c: *Conn, kind: codec_policy.Lossless, x: u16, y: u16, w: u16, h: 
         bw = bytes.Writer.init(&s.enc_buf, gpa);
         try fastpath.writeBitmapRectBpp(&bw, x, y, w, h, px, stride, bpp);
     }
-    if (s.upd.items.len + s.enc_buf.items.len > bitmapBudget(c) or s.upd_rects == 0xFFFF) try flushBitmaps(c);
-    if (s.upd.items.len == 0) {
-        var uw = bytes.Writer.init(&s.upd, gpa);
-        try uw.u16le(1); // UPDATETYPE_BITMAP
-        try uw.u16le(0); // numberRectangles, patched
-    }
+    // Emit one bitmap rect per update: Windows 11 24H2 mstscax.dll drops rects [1..N-1].
+    s.upd.clearRetainingCapacity();
+    var uw = bytes.Writer.init(&s.upd, gpa);
+    try uw.u16le(1);
+    try uw.u16le(1);
     try s.upd.appendSlice(gpa, s.enc_buf.items);
-    s.upd_rects += 1;
-    s.frame_bytes += s.enc_buf.items.len;
-    s.stats.bitmaps += 1;
-}
-
-/// Max bytes of one bitmap update; slow-path is capped by the bulk compressor's input (MS-RDPBCGR 3.1.8.1).
-fn bitmapBudget(c: *Conn) usize {
-    if (c.fastpath_output) return fastpath.max_update_payload;
-    const slow = conn_mod.max_slow_update;
-    const cmp = c.updateCompressor(.bitmap) orelse return slow;
-    return @min(slow, bulk_codec.maxInput(cmp.type) catch slow);
-}
-
-fn flushBitmaps(c: *Conn) conn_mod.Error!void {
-    const s = &c.ch.legacy;
-    if (s.upd_rects == 0) return;
-    std.mem.writeInt(u16, s.upd.items[2..4], s.upd_rects, .little);
     try c.queueUpdate(.bitmap, s.upd.items);
     s.upd.clearRetainingCapacity();
-    s.upd_rects = 0;
     if (c.out.items.len > 256 * 1024) try c.flush();
+    s.frame_bytes += s.enc_buf.items.len;
+    s.stats.bitmaps += 1;
 }
 
 /// The client's MultifragmentUpdate size (MS-RDPBCGR 2.2.7.2.6) when above one fast-path PDU's payload.
@@ -643,20 +622,18 @@ fn sendNsc(c: *Conn, id: u8, client: nsc.Caps) conn_mod.Error!void {
                     },
                 };
                 defer gpa.free(data);
-                if (upd.items.len > 0 and upd.items.len + surface_bits_header_len + data.len > max) {
-                    try c.queueUpdate(.surfcmds, upd.items);
-                    upd.clearRetainingCapacity();
-                    if (c.out.items.len > 256 * 1024) try c.flush();
-                }
+                // Emit one Set Surface Bits command per update: Windows 11 24H2 mstscax.dll drops commands [1..N-1].
+                upd.clearRetainingCapacity();
                 rfx.writeSurfaceBits(&uw, rfx.cmdtype_set_surface_bits, @intCast(x), @intCast(y), w, h, id, data) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => unreachable, // tiles are inside the desktop (u16)
                 };
+                try c.queueUpdate(.surfcmds, upd.items);
+                if (c.out.items.len > 256 * 1024) try c.flush();
                 s.stats.surface_bits += 1;
             }
         }
     }
-    if (upd.items.len > 0) try c.queueUpdate(.surfcmds, upd.items);
 }
 
 const testing = std.testing;
@@ -725,6 +702,113 @@ test "Frame Acknowledge counter does not wrap at 2^32" {
     s.stats.acks = std.math.maxInt(u32);
     try onFrameAck(&c, &.{ 0xff, 0xff, 0xff, 0xff }); // 0xFFFFFFFF: all of them
     try testing.expectEqual(@as(u64, 1 << 32), s.stats.acks);
+}
+
+test "surface_bits_header_len matches writeSurfaceBits wire framing" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(testing.allocator);
+    var w = bytes.Writer.init(&list, testing.allocator);
+    const payload = [_]u8{ 0xAA, 0xBB, 0xCC };
+    try rfx.writeSurfaceBits(&w, rfx.cmdtype_set_surface_bits, 0, 0, 64, 64, 1, &payload);
+    try testing.expectEqual(surface_bits_header_len + payload.len, list.items.len);
+}
+
+test "legacy bitmap and NSCodec updates emit one rectangle / command per fast-path update" {
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    var tls_ctx: @import("../net/tls.zig").Context = undefined;
+    var auth_cfg: conn_mod.AuthConfig = undefined;
+    var c = Conn.init(testing.allocator, @import("../net/transport.zig").Transport.init(fds[0]), &tls_ctx, &auth_cfg, null, "test");
+    defer c.deinit();
+    c.width = 200;
+    c.height = 130;
+    c.bpp = 32;
+    c.fastpath_output = true;
+    c.client_caps.general_extra_flags = caps.extra_fastpath_output_supported | caps.extra_no_bitmap_compression_hdr;
+    c.client_caps.multifragment_max_request_size = 0x3F0000;
+    try c.enc.reset(200, 130);
+    const px = try testing.allocator.alloc(u8, 200 * 130 * 4);
+    defer testing.allocator.free(px);
+    for (0..130) |y| {
+        for (0..200) |x| {
+            const i = (y * 200 + x) * 4;
+            px[i] = @truncate(x);
+            px[i + 1] = @truncate(y);
+            px[i + 2] = 0x80;
+            px[i + 3] = 0xFF;
+        }
+    }
+    _ = try c.enc.diff(px, 200 * 4);
+
+    c.ch.legacy.policy = .{ .lossless = .planar };
+    try sendLosslessLeaving(&c, .owed);
+    var drain: [65536]u8 = undefined;
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(testing.allocator);
+    while (true) {
+        const n = std.c.recv(fds[1], &drain, drain.len, std.c.MSG.DONTWAIT);
+        if (n <= 0) break;
+        try wire.appendSlice(testing.allocator, drain[0..@intCast(n)]);
+    }
+    try wire.appendSlice(testing.allocator, c.out.items);
+    c.out.clearRetainingCapacity();
+
+    var r = bytes.Reader.init(wire.items);
+    var bmp_pdus: usize = 0;
+    while (r.remaining() > 0) {
+        const start = r.pos;
+        _ = try r.byte();
+        const flen = try fastpath.readLength(&r);
+        const uh = try r.byte();
+        const code: fastpath.UpdateCode = @fromBackingInt(@intCast(@as(u4, @truncate(uh))));
+        const sz = try r.u16le();
+        const body = try r.bytes(sz);
+        try testing.expectEqual(start + flen, r.pos);
+        try testing.expectEqual(fastpath.UpdateCode.bitmap, code);
+        try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, body[0..2], .little));
+        try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, body[2..4], .little));
+        bmp_pdus += 1;
+    }
+    try testing.expectEqual(@as(usize, 12), bmp_pdus);
+
+    wire.clearRetainingCapacity();
+    try sendNsc(&c, nsc.codec_id, .{});
+    try c.flush();
+    while (true) {
+        const n = std.c.recv(fds[1], &drain, drain.len, std.c.MSG.DONTWAIT);
+        if (n <= 0) break;
+        try wire.appendSlice(testing.allocator, drain[0..@intCast(n)]);
+    }
+    try wire.appendSlice(testing.allocator, c.out.items);
+    c.out.clearRetainingCapacity();
+
+    var sr = bytes.Reader.init(wire.items);
+    var reasm: std.ArrayList(u8) = .empty;
+    defer reasm.deinit(testing.allocator);
+    var surf_pdus: usize = 0;
+    while (sr.remaining() > 0) {
+        const start = sr.pos;
+        _ = try sr.byte();
+        const flen = try fastpath.readLength(&sr);
+        const uh = try sr.byte();
+        const code: fastpath.UpdateCode = @fromBackingInt(@intCast(@as(u4, @truncate(uh))));
+        const frag: fastpath.Fragment = @fromBackingInt(@intCast(@as(u2, @truncate(uh >> 4))));
+        const sz = try sr.u16le();
+        const body = try sr.bytes(sz);
+        try testing.expectEqual(start + flen, sr.pos);
+        try testing.expectEqual(fastpath.UpdateCode.surfcmds, code);
+        try reasm.appendSlice(testing.allocator, body);
+        if (frag == .single or frag == .last) {
+            try testing.expectEqual(rfx.cmdtype_set_surface_bits, std.mem.readInt(u16, reasm.items[0..2], .little));
+            const bdata_len = std.mem.readInt(u32, reasm.items[18..22], .little);
+            try testing.expectEqual(surface_bits_header_len + @as(usize, bdata_len), reasm.items.len);
+            reasm.clearRetainingCapacity();
+            surf_pdus += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), reasm.items.len);
+    try testing.expectEqual(@as(usize, 3), surf_pdus);
 }
 
 test {

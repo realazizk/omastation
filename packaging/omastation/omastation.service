@@ -1,5 +1,5 @@
 [Unit]
-Description=omastation: RDP server for this Hyprland session
+Description=omastation: RDP server for this desktop session
 PartOf=graphical-session.target
 After=graphical-session.target
 Requisite=graphical-session.target

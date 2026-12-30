@@ -2,13 +2,18 @@
 //! and the client's requests applied to Hyprland. Window orders mark rectangles in the desktop stream.
 
 const std = @import("std");
+const c = @import("c");
 const bytes = @import("../core/bytes.zig");
 const rail = @import("../channel/rail.zig");
 const hypr = @import("hypr.zig");
+const backend = @import("backend.zig");
+const kde_lock = @import("kde/lock.zig");
 const toplevels = @import("toplevels.zig");
 const xdg = @import("xdg.zig");
 const icon = @import("icon.zig");
 const clipboard = @import("clipboard.zig");
+
+extern "c" var environ: [*:null]?[*:0]u8;
 
 const Allocator = std.mem.Allocator;
 const Window = toplevels.Window;
@@ -220,11 +225,16 @@ pub const RemoteApp = struct {
     resolved: std.StringHashMapUnmanaged(?*AppIcons) = .empty,
     icon_list: std.ArrayList(*AppIcons) = .empty,
     cache: IconCache = .{},
+    spawned_pids: std.ArrayList(c.pid_t) = .empty,
 
     pub fn init(gpa: Allocator, ipc: hypr.Ipc, opts: Options) RemoteApp {
+        return initSource(gpa, .{ .hypr = ipc }, opts);
+    }
+
+    pub fn initSource(gpa: Allocator, source: backend.WindowSource, opts: Options) RemoteApp {
         return .{
             .gpa = gpa,
-            .tracker = .init(gpa, ipc, opts.windows),
+            .tracker = .initSource(gpa, source, opts.windows),
             .opts = opts,
             .next_id = @max(1, opts.first_window_id),
             .xdg_arena = .init(gpa),
@@ -234,6 +244,8 @@ pub const RemoteApp = struct {
     /// Stops first if still started.
     pub fn deinit(ra: *RemoteApp) void {
         ra.stop();
+        ra.reapSpawned();
+        ra.spawned_pids.deinit(ra.gpa);
         ra.clearSent();
         ra.sent.deinit(ra.gpa);
         ra.sent_z.deinit(ra.gpa);
@@ -254,12 +266,19 @@ pub const RemoteApp = struct {
     }
 
     pub fn start(ra: *RemoteApp) hypr.Error!void {
+        if (ra.tracker.source == .kde) {
+            const Bridge = @import("kde/kwin_bridge.zig").Bridge;
+            ra.tracker.source.kde.setNotifyCoalesceMs(Bridge.remoteapp_notify_coalesce_ms);
+        }
         try ra.tracker.start();
     }
 
-    /// Returns minimized windows to a visible workspace; call before Desktop.leave.
     pub fn stop(ra: *RemoteApp) void {
-        if (ra.tracker.started) {
+        if (ra.tracker.source == .kde) {
+            const Bridge = @import("kde/kwin_bridge.zig").Bridge;
+            ra.tracker.source.kde.setNotifyCoalesceMs(Bridge.default_notify_coalesce_ms);
+        }
+        if (ra.tracker.started and ra.tracker.source == .hypr) {
             _ = ra.tracker.resync() catch false;
             for (ra.tracker.model.windows) |*w| {
                 if (std.mem.eql(u8, w.workspace, toplevels.minimized_workspace)) _ = ra.unminimize(w);
@@ -315,6 +334,7 @@ pub const RemoteApp = struct {
 
     /// Orders for what changed since the client was last told (3.3.5.1.6); none before desktopSync.
     pub fn update(ra: *RemoteApp, now_ms: i64, out: *Batch) !bool {
+        ra.reapSpawned();
         _ = try ra.tracker.tick(now_ms);
         if (!ra.synced or ra.tracker.generation == ra.seen_generation) return false;
         ra.seen_generation = ra.tracker.generation;
@@ -573,7 +593,11 @@ pub const RemoteApp = struct {
     }
 
     fn run(ra: *RemoteApp, cmd: []const u8) bool {
-        const resp = ra.tracker.ipc.request(ra.gpa, cmd) catch |err| {
+        const ipc = switch (ra.tracker.source) {
+            .hypr => |*ipc| ipc,
+            .kde => return false,
+        };
+        const resp = ipc.request(ra.gpa, cmd) catch |err| {
             log.warn("hyprland unreachable for `{s}`: {t}", .{ cmd[0..@min(cmd.len, 200)], err });
             return false;
         };
@@ -594,35 +618,24 @@ pub const RemoteApp = struct {
     pub fn activate(ra: *RemoteApp, a: rail.Activate) Outcome {
         const w = ra.window(a.window_id) orelse return .ignored;
         if (!a.enabled) return .done;
-        if (isOurMinimized(w) and !ra.unminimize(w)) return .failed;
-        return done(ra.focus(w.address));
+        switch (ra.tracker.source) {
+            .hypr => {
+                if (isOurMinimized(w) and !ra.unminimize(w)) return .failed;
+                return done(ra.focus(w.address));
+            },
+            .kde => |bridge| {
+                if (w.show == .minimized) bridge.unminimizeWindow(w.address) catch return .failed;
+                bridge.activateWindow(w.address) catch return .failed;
+                ra.tracker.dirty = true;
+                return .done;
+            },
+        }
     }
 
     /// System Command PDU (3.3.5.2.5.3).
     pub fn sysCommand(ra: *RemoteApp, cmd: rail.SysCommand) Outcome {
         const w = ra.window(cmd.window_id) orelse return .ignored;
-        var buf: [512]u8 = undefined;
         switch (cmd.command) {
-            rail.sc_minimize => {
-                if (w.show == .minimized) return .done;
-                return done(ra.minimize(w));
-            },
-            rail.sc_maximize => {
-                if (isOurMinimized(w) and !ra.unminimize(w)) return .failed;
-                if (w.show == .maximized) return .done;
-                if (w.show == .fullscreen and !ra.run(hypr.formatFullscreenWindow(&buf, w.address, .fullscreen, .unset) catch return .failed)) return .failed;
-                return done(ra.run(hypr.formatFullscreenWindow(&buf, w.address, .maximized, .set) catch return .failed));
-            },
-            rail.sc_restore => switch (w.show) {
-                .minimized => {
-                    if (isOurMinimized(w) and !ra.unminimize(w)) return .failed;
-                    return done(ra.focus(w.address));
-                },
-                .maximized => return done(ra.run(hypr.formatFullscreenWindow(&buf, w.address, .maximized, .unset) catch return .failed)),
-                .fullscreen => return done(ra.run(hypr.formatFullscreenWindow(&buf, w.address, .fullscreen, .unset) catch return .failed)),
-                .normal => return .done,
-            },
-            rail.sc_close => return done(ra.run(hypr.formatCloseWindow(&buf, w.address) catch return .failed)),
             rail.sc_move, rail.sc_size => {
                 const p = ra.tracker.output(w.output) orelse return .failed;
                 const o = p.rdpRect();
@@ -643,7 +656,76 @@ pub const RemoteApp = struct {
                     .pos_y = clampI16(w.rect.y),
                 } };
             },
-            else => return .unsupported, // SC_KEYMENU, SC_DEFAULT
+            else => {},
+        }
+        switch (ra.tracker.source) {
+            .kde => |bridge| switch (cmd.command) {
+                rail.sc_minimize => {
+                    if (w.show == .minimized) return .done;
+                    bridge.minimizeWindow(w.address) catch return .failed;
+                    ra.tracker.dirty = true;
+                    return .done;
+                },
+                rail.sc_maximize => {
+                    if (w.show == .minimized) bridge.unminimizeWindow(w.address) catch return .failed;
+                    if (w.show == .maximized) return .done;
+                    if (w.show == .fullscreen) bridge.setFullscreen(w.address, false) catch return .failed;
+                    bridge.maximizeWindow(w.address) catch return .failed;
+                    ra.tracker.dirty = true;
+                    return .done;
+                },
+                rail.sc_restore => switch (w.show) {
+                    .minimized => {
+                        bridge.unminimizeWindow(w.address) catch return .failed;
+                        bridge.activateWindow(w.address) catch return .failed;
+                        ra.tracker.dirty = true;
+                        return .done;
+                    },
+                    .maximized => {
+                        bridge.restoreWindow(w.address) catch return .failed;
+                        ra.tracker.dirty = true;
+                        return .done;
+                    },
+                    .fullscreen => {
+                        bridge.setFullscreen(w.address, false) catch return .failed;
+                        ra.tracker.dirty = true;
+                        return .done;
+                    },
+                    .normal => return .done,
+                },
+                rail.sc_close => {
+                    bridge.closeWindow(w.address) catch return .failed;
+                    ra.tracker.dirty = true;
+                    return .done;
+                },
+                else => return .unsupported,
+            },
+            .hypr => {
+                var buf: [512]u8 = undefined;
+                switch (cmd.command) {
+                    rail.sc_minimize => {
+                        if (w.show == .minimized) return .done;
+                        return done(ra.minimize(w));
+                    },
+                    rail.sc_maximize => {
+                        if (isOurMinimized(w) and !ra.unminimize(w)) return .failed;
+                        if (w.show == .maximized) return .done;
+                        if (w.show == .fullscreen and !ra.run(hypr.formatFullscreenWindow(&buf, w.address, .fullscreen, .unset) catch return .failed)) return .failed;
+                        return done(ra.run(hypr.formatFullscreenWindow(&buf, w.address, .maximized, .set) catch return .failed));
+                    },
+                    rail.sc_restore => switch (w.show) {
+                        .minimized => {
+                            if (isOurMinimized(w) and !ra.unminimize(w)) return .failed;
+                            return done(ra.focus(w.address));
+                        },
+                        .maximized => return done(ra.run(hypr.formatFullscreenWindow(&buf, w.address, .maximized, .unset) catch return .failed)),
+                        .fullscreen => return done(ra.run(hypr.formatFullscreenWindow(&buf, w.address, .fullscreen, .unset) catch return .failed)),
+                        .normal => return .done,
+                    },
+                    rail.sc_close => return done(ra.run(hypr.formatCloseWindow(&buf, w.address) catch return .failed)),
+                    else => return .unsupported,
+                }
+            },
         }
     }
 
@@ -674,12 +756,23 @@ pub const RemoteApp = struct {
         if (near(target, w.rect)) return .done;
         const p = ra.tracker.outputAt(target.x, target.y) orelse ra.tracker.output(w.output) orelse return .failed;
         const l = p.toLogical(target);
-        var buf: [512]u8 = undefined;
-        if (w.show == .maximized and !ra.run(hypr.formatFullscreenWindow(&buf, w.address, .maximized, .unset) catch return .failed)) return .failed;
-        if (w.show == .fullscreen and !ra.run(hypr.formatFullscreenWindow(&buf, w.address, .fullscreen, .unset) catch return .failed)) return .failed;
-        if (!w.floating and !ra.run(hypr.formatFloatWindow(&buf, w.address, true) catch return .failed)) return .failed;
-        if (!ra.run(hypr.formatResizeWindowPixel(&buf, w.address, @max(1, l.width), @max(1, l.height)) catch return .failed)) return .failed;
-        return done(ra.run(hypr.formatMoveWindowPixel(&buf, w.address, l.x, l.y) catch return .failed));
+        switch (ra.tracker.source) {
+            .kde => |bridge| {
+                if (w.show == .maximized) bridge.restoreWindow(w.address) catch return .failed;
+                if (w.show == .fullscreen) bridge.setFullscreen(w.address, false) catch return .failed;
+                bridge.setWindowGeometry(w.address, l.x, l.y, @max(1, l.width), @max(1, l.height)) catch return .failed;
+                ra.tracker.dirty = true;
+                return .done;
+            },
+            .hypr => {
+                var buf: [512]u8 = undefined;
+                if (w.show == .maximized and !ra.run(hypr.formatFullscreenWindow(&buf, w.address, .maximized, .unset) catch return .failed)) return .failed;
+                if (w.show == .fullscreen and !ra.run(hypr.formatFullscreenWindow(&buf, w.address, .fullscreen, .unset) catch return .failed)) return .failed;
+                if (!w.floating and !ra.run(hypr.formatFloatWindow(&buf, w.address, true) catch return .failed)) return .failed;
+                if (!ra.run(hypr.formatResizeWindowPixel(&buf, w.address, @max(1, l.width), @max(1, l.height)) catch return .failed)) return .failed;
+                return done(ra.run(hypr.formatMoveWindowPixel(&buf, w.address, l.x, l.y) catch return .failed));
+            },
+        }
     }
 
     /// Get Application ID (3.3.5.2.7.1, 2.2.2.8.1): groups taskbar buttons; null for an unknown window.
@@ -767,11 +860,73 @@ pub const RemoteApp = struct {
             error.BadArguments => .{ .result = rail.exec_e_fail, .raw = error_invalid_parameter },
         };
         // RAIL_EXEC_E_SESSION_LOCKED: nothing starts behind the lock screen.
-        const locked = hypr.isLocked(&ra.tracker.ipc, ra.gpa) catch return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
-        if (locked) return .{ .result = rail.exec_e_session_locked };
-        const req = formatExecCmd(a, cmd) catch return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
-        if (!ra.run(req)) return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
-        return .{ .result = rail.exec_s_ok };
+        switch (ra.tracker.source) {
+            .hypr => |*ipc| {
+                const locked = hypr.isLocked(ipc, ra.gpa) catch return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
+                if (locked) return .{ .result = rail.exec_e_session_locked };
+                const req = formatExecCmd(a, cmd) catch return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
+                if (!ra.run(req)) return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
+                return .{ .result = rail.exec_s_ok };
+            },
+            .kde => |bridge| {
+                const locked = bridge.bus.callBool(
+                    kde_lock.screensaver_service,
+                    kde_lock.screensaver_path,
+                    kde_lock.screensaver_iface,
+                    "GetActive",
+                    &.{},
+                    kde_lock.default_timeout_ms,
+                ) catch return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
+                if (locked) return .{ .result = rail.exec_e_session_locked };
+                if (!ra.spawnShellDetached(a, cmd)) return .{ .result = rail.exec_e_fail, .raw = error_gen_failure };
+                return .{ .result = rail.exec_s_ok };
+            },
+        }
+    }
+
+    fn reapSpawned(ra: *RemoteApp) void {
+        var i: usize = 0;
+        while (i < ra.spawned_pids.items.len) {
+            if (c.waitpid(ra.spawned_pids.items[i], null, c.WNOHANG) != 0) {
+                _ = ra.spawned_pids.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn spawnShellDetached(ra: *RemoteApp, a: Allocator, cmd: []const u8) bool {
+        ra.reapSpawned();
+        const cmd_z = a.dupeSentinel(u8, cmd, 0) catch return false;
+
+        var fa: c.posix_spawn_file_actions_t = undefined;
+        if (c.posix_spawn_file_actions_init(&fa) != 0) return false;
+        defer _ = c.posix_spawn_file_actions_destroy(&fa);
+
+        var attr: c.posix_spawnattr_t = undefined;
+        if (c.posix_spawnattr_init(&attr) != 0) return false;
+        defer _ = c.posix_spawnattr_destroy(&attr);
+
+        var no_signals: c.sigset_t = undefined;
+        _ = c.sigemptyset(&no_signals);
+
+        if (c.posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", c.O_RDONLY, 0) != 0 or
+            c.posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", c.O_WRONLY, 0) != 0 or
+            c.posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", c.O_WRONLY, 0) != 0 or
+            c.posix_spawnattr_setflags(&attr, c.POSIX_SPAWN_SETPGROUP | c.POSIX_SPAWN_SETSIGMASK) != 0 or
+            c.posix_spawnattr_setpgroup(&attr, 0) != 0 or
+            c.posix_spawnattr_setsigmask(&attr, &no_signals) != 0)
+        {
+            return false;
+        }
+
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr };
+        var pid: c.pid_t = 0;
+        if (c.posix_spawn(&pid, "/bin/sh", &fa, &attr, @ptrCast(@constCast(&argv)), @ptrCast(environ)) != 0) {
+            return false;
+        }
+        ra.spawned_pids.append(ra.gpa, pid) catch {};
+        return true;
     }
 
     pub const ExecError = error{ OutOfMemory, DecodeFailed, NotInAllowList, FileNotFound, BadArguments };
@@ -1066,4 +1221,211 @@ test "unminimize returns to an open special or named workspace and skips empty w
     var empty_placed = placed;
     empty_placed[0].monitor.workspace = "";
     try std.testing.expectEqual(@as(?[]const u8, null), RemoteApp.unminimizeTarget(&buf, &empty_placed, 0, "99"));
+}
+
+test "KDE RemoteApp: desktopSync, incremental update, activate, sysCommand, and windowMove via KWin Bridge" {
+    const dbus = @import("kde/dbus.zig");
+    const kwin_bridge = @import("kde/kwin_bridge.zig");
+
+    const bin: [:0]const u8 = blk: {
+        for ([_][:0]const u8{ "/usr/bin/dbus-daemon", "/bin/dbus-daemon" }) |p| {
+            if (c.access(p.ptr, c.X_OK) == 0) break :blk p;
+        }
+        return error.SkipZigTest;
+    };
+
+    var pipefds: [2]c_int = undefined;
+    if (c.pipe2(&pipefds, c.O_CLOEXEC) != 0) return error.SkipZigTest;
+    const pid = c.fork();
+    if (pid < 0) {
+        _ = c.close(pipefds[0]);
+        _ = c.close(pipefds[1]);
+        return error.SkipZigTest;
+    }
+    if (pid == 0) {
+        _ = c.close(pipefds[0]);
+        _ = c.fcntl(pipefds[1], c.F_SETFD, @as(c_int, 0));
+        const devnull = c.open("/dev/null", c.O_RDWR);
+        if (devnull >= 0) {
+            _ = c.dup2(devnull, 0);
+            _ = c.dup2(devnull, 1);
+            _ = c.dup2(devnull, 2);
+            if (devnull > 2) _ = c.close(devnull);
+        }
+        var fd_arg_buf: [32]u8 = undefined;
+        const fd_arg = std.fmt.bufPrintSentinel(&fd_arg_buf, "--print-address={d}", .{pipefds[1]}, 0) catch c._exit(127);
+        var argv = [_:null]?[*:0]u8{
+            @constCast(bin.ptr),
+            @constCast("--session"),
+            @constCast("--nofork"),
+            @constCast("--nopidfile"),
+            @constCast("--address=unix:tmpdir=/tmp"),
+            @constCast(fd_arg.ptr),
+        };
+        _ = c.execv(bin.ptr, &argv);
+        c._exit(127);
+    }
+    _ = c.close(pipefds[1]);
+    defer {
+        _ = c.kill(pid, c.SIGTERM);
+        var st: c_int = 0;
+        _ = c.waitpid(pid, &st, 0);
+    }
+    var addr_buf: [256]u8 = undefined;
+    var addr_len: usize = 0;
+    {
+        defer _ = c.close(pipefds[0]);
+        var total: usize = 0;
+        var pfd = c.struct_pollfd{ .fd = pipefds[0], .events = c.POLLIN, .revents = 0 };
+        while (total < addr_buf.len) {
+            if (c.poll(&pfd, 1, 3000) <= 0) return error.SkipZigTest;
+            const n = c.read(pipefds[0], addr_buf[total..].ptr, addr_buf.len - total);
+            if (n <= 0) break;
+            total += @intCast(n);
+            if (std.mem.indexOfScalar(u8, addr_buf[0..total], '\n')) |nl| {
+                addr_len = nl;
+                break;
+            }
+        }
+    }
+    if (addr_len == 0) return error.SkipZigTest;
+    const addr = addr_buf[0..addr_len];
+
+    var srv_bus = try dbus.Bus.openAddress(addr);
+    defer srv_bus.deinit();
+    const bridge = try kwin_bridge.Bridge.initWithOptions(std.testing.allocator, &srv_bus, .{ .load_script = false });
+    defer bridge.deinit();
+
+    var dest_buf: [64]u8 = undefined;
+    const srv_dest = try std.fmt.bufPrintSentinel(&dest_buf, "{s}", .{try srv_bus.uniqueName()}, 0);
+
+    const win_uuid = "{11111111-2222-3333-4444-555555555555}";
+    const initial_snap =
+        "{\"screens\":[{\"name\":\"Virtual-RDP-1\",\"x\":100,\"y\":0,\"width\":1536,\"height\":864,\"scale\":1.25,\"maxX\":100,\"maxY\":0,\"maxW\":1536,\"maxH\":820}]," ++
+        "\"windows\":[{\"uuid\":\"" ++ win_uuid ++ "\",\"caption\":\"Konsole\",\"resourceClass\":\"org.kde.konsole\",\"resourceName\":\"konsole\",\"pid\":42,\"x\":180,\"y\":40,\"width\":800,\"height\":600,\"outputName\":\"Virtual-RDP-1\",\"desktopIds\":[\"d1\"],\"minimized\":false,\"maximized\":false,\"fullScreen\":false,\"keepAbove\":false,\"floating\":true,\"xwayland\":false,\"excludeFromCapture\":false,\"normalWindow\":true,\"skipTaskbar\":false,\"stackIndex\":0}]," ++
+        "\"activeUuid\":\"" ++ win_uuid ++ "\",\"currentDesktopId\":\"d1\"}";
+
+    const Peer = struct {
+        addr: []const u8,
+        dest: [:0]const u8,
+        snap: [:0]const u8,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        ops: [16][128]u8 = undefined,
+        op_lens: [16]usize = @splat(0),
+        op_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        next_slot: dbus.Slot = .{},
+
+        fn record(p: *@This(), txt: []const u8) void {
+            const idx = p.op_count.load(.monotonic);
+            if (idx < p.ops.len) {
+                const n = @min(txt.len, p.ops[idx].len);
+                @memcpy(p.ops[idx][0..n], txt[0..n]);
+                p.op_lens[idx] = n;
+                p.op_count.store(idx + 1, .release);
+            }
+        }
+
+        fn hasOp(p: *@This(), needle: []const u8) bool {
+            const count = p.op_count.load(.acquire);
+            for (0..count) |k| {
+                if (std.mem.indexOf(u8, p.ops[k][0..p.op_lens[k]], needle) != null) return true;
+            }
+            return false;
+        }
+
+        fn onNext(msg: ?*c.sd_bus_message, ud: ?*anyopaque, _: ?*c.sd_bus_error) callconv(.c) c_int {
+            const st: *@This() = @ptrCast(@alignCast(ud.?));
+            const m = msg orelse return 0;
+            const txt = dbus.readBasicString(m) catch return 0;
+            var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer a.deinit();
+            const val = std.json.parseFromSliceLeaky(std.json.Value, a.allocator(), txt, .{}) catch return 1;
+            const op = val.object.get("op").?.string;
+            if (std.mem.eql(u8, op, "stop")) {
+                st.stop.store(true, .release);
+                return 1;
+            }
+            st.record(txt);
+            const id: u64 = if (val.object.get("id")) |v| @intCast(v.integer) else 0;
+            const seq: u64 = if (val.object.get("seq")) |v| @intCast(v.integer) else 0;
+            const reply_txt: [:0]const u8 = if (std.mem.eql(u8, op, "snapshot")) st.snap else "{\"ok\":true}";
+            var cb_bus: dbus.Bus = .{ .raw = c.sd_bus_message_get_bus(m) };
+            cb_bus.callVoid(st.dest, kwin_bridge.default_object_path, kwin_bridge.bridge_interface, "CommandReply", &.{ .{ .u64 = id }, .{ .string = reply_txt } }, 2000) catch {};
+            st.next_slot.deinit();
+            st.next_slot = cb_bus.callAsync(st.dest, kwin_bridge.default_object_path, kwin_bridge.bridge_interface, "NextCommand", &.{.{ .u64 = seq }}, onNext, st, 5000) catch .{};
+            return 1;
+        }
+
+        fn run(st: *@This()) void {
+            var bus = dbus.Bus.openAddress(st.addr) catch return;
+            defer {
+                st.next_slot.deinit();
+                bus.deinit();
+            }
+            st.next_slot = bus.callAsync(st.dest, kwin_bridge.default_object_path, kwin_bridge.bridge_interface, "NextCommand", &.{.{ .u64 = 0 }}, onNext, st, 5000) catch return;
+            st.ready.store(true, .release);
+            while (!st.stop.load(.acquire)) {
+                var pfd = c.struct_pollfd{ .fd = bus.fd(), .events = bus.events() | @as(i16, c.POLLIN), .revents = 0 };
+                _ = c.poll(&pfd, 1, 15);
+                _ = bus.process() catch break;
+            }
+        }
+    };
+
+    var peer: Peer = .{ .addr = addr, .dest = srv_dest, .snap = initial_snap };
+    const th = try std.Thread.spawn(.{}, Peer.run, .{&peer});
+    defer {
+        peer.stop.store(true, .release);
+        th.join();
+    }
+
+    var iter: u32 = 0;
+    while (bridge.parked_call == null and iter < 200) : (iter += 1) {
+        var pfd = c.struct_pollfd{ .fd = srv_bus.fd(), .events = srv_bus.events() | @as(i16, c.POLLIN), .revents = 0 };
+        _ = c.poll(&pfd, 1, 15);
+        _ = try srv_bus.process();
+    }
+    try std.testing.expect(bridge.parked_call != null);
+
+    var ra = RemoteApp.initSource(std.testing.allocator, .{ .kde = bridge }, .{});
+    defer ra.deinit();
+    try ra.start();
+    try std.testing.expectEqual(@as(usize, 1), ra.tracker.model.windows.len);
+    const wid = ra.windowId(kwin_bridge.windowIdFromUuid(win_uuid).address) orelse blk: {
+        var batch = Batch.init(std.testing.allocator);
+        defer batch.deinit();
+        try ra.desktopSync(&batch);
+        try std.testing.expect(batch.orders.items.len >= 2);
+        break :blk ra.windowId(kwin_bridge.windowIdFromUuid(win_uuid).address).?;
+    };
+
+    const updated_snap =
+        "{\"screens\":[{\"name\":\"Virtual-RDP-1\",\"x\":100,\"y\":0,\"width\":1536,\"height\":864,\"scale\":1.25,\"maxX\":100,\"maxY\":0,\"maxW\":1536,\"maxH\":820}]," ++
+        "\"windows\":[{\"uuid\":\"" ++ win_uuid ++ "\",\"caption\":\"Konsole — vim\",\"resourceClass\":\"org.kde.konsole\",\"resourceName\":\"konsole\",\"pid\":42,\"x\":180,\"y\":40,\"width\":800,\"height\":600,\"outputName\":\"Virtual-RDP-1\",\"desktopIds\":[\"d1\"],\"minimized\":false,\"maximized\":false,\"fullScreen\":false,\"keepAbove\":false,\"floating\":true,\"xwayland\":false,\"excludeFromCapture\":false,\"normalWindow\":true,\"skipTaskbar\":false,\"stackIndex\":0}]," ++
+        "\"activeUuid\":\"" ++ win_uuid ++ "\",\"currentDesktopId\":\"d1\"}";
+    try bridge.ingestSnapshotJson(updated_snap);
+    {
+        var batch = Batch.init(std.testing.allocator);
+        defer batch.deinit();
+        try std.testing.expect(try ra.update(1000, &batch));
+        try std.testing.expectEqualStrings("Konsole — vim", ra.tracker.model.windows[0].title);
+    }
+
+    try std.testing.expectEqual(Outcome.done, ra.activate(.{ .window_id = wid, .enabled = true }));
+    try std.testing.expectEqual(Outcome.done, ra.sysCommand(.{ .window_id = wid, .command = rail.sc_minimize }));
+    try std.testing.expectEqual(Outcome.done, ra.sysCommand(.{ .window_id = wid, .command = rail.sc_maximize }));
+    try std.testing.expectEqual(Outcome.done, ra.sysCommand(.{ .window_id = wid, .command = rail.sc_close }));
+    switch (ra.sysCommand(.{ .window_id = wid, .command = rail.sc_move })) {
+        .local_move_size => |l| try std.testing.expectEqual(rail.wmsz_keymove, l.move_size_type),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(Outcome.done, ra.windowMove(.{ .window_id = wid, .left = 250, .top = 125, .right = 750, .bottom = 375 }));
+
+    try std.testing.expect(peer.hasOp("\"op\":\"activate\""));
+    try std.testing.expect(peer.hasOp("\"op\":\"minimize\""));
+    try std.testing.expect(peer.hasOp("\"op\":\"maximize\""));
+    try std.testing.expect(peer.hasOp("\"op\":\"close\""));
+    try std.testing.expect(peer.hasOp("\"op\":\"set_geometry\""));
+    try std.testing.expect(peer.hasOp("\"x\":300,\"y\":100,\"width\":400,\"height\":200"));
 }

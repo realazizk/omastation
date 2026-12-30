@@ -6,7 +6,7 @@ const bytes = @import("../core/bytes.zig");
 const rail = @import("../channel/rail.zig");
 const rdp = @import("../proto/rdp.zig");
 const caps = @import("../proto/caps.zig");
-const hypr = @import("../session/hypr.zig");
+const backend_mod = @import("../session/backend.zig");
 const session_ra = @import("../session/remoteapp.zig");
 const vc = @import("vc.zig");
 const conn_mod = @import("conn.zig");
@@ -34,12 +34,12 @@ pub const max_early_pdus = 16;
 pub fn wanted(c: *const Conn) bool {
     if (c.info_flags & rdp.info_rail == 0) return false;
     if (!c.vc.opts.remoteapp) return false;
-    return ipcOf(c) != null;
+    return windowSourceOf(c) != null;
 }
 
-fn ipcOf(c: *const Conn) ?hypr.Ipc {
-    if (c.desktop) |d| return d.ipc;
-    return c.vc.opts.remoteapp_ipc;
+fn windowSourceOf(c: *const Conn) ?backend_mod.WindowSource {
+    if (c.desktop) |d| return d.windowSource();
+    return c.vc.opts.remoteapp_source;
 }
 
 fn railServerCaps() rail.ServerCaps {
@@ -115,10 +115,11 @@ pub const RemoteApp = struct {
         }, negotiated, c.info_flags);
         const o = &c.vc.opts;
         log.info("{s}: RemoteApp: rail level 0x{x}, window level {d}, icon caches {d}x{d}", .{ c.peer, negotiated.rail_support_level, negotiated.wnd_support_level, negotiated.num_icon_caches, negotiated.num_icon_cache_entries });
+        const src = windowSourceOf(c) orelse return null;
         return .{
             .conn = c,
             .srv = srv,
-            .app = session_ra.RemoteApp.init(c.gpa, ipcOf(c).?, .{
+            .app = session_ra.RemoteApp.initSource(c.gpa, src, .{
                 .xdg = o.remoteapp_xdg,
                 .launcher = o.remoteapp_launcher,
                 .path = o.remoteapp_path,
@@ -140,7 +141,7 @@ pub const RemoteApp = struct {
     pub fn start(self: *RemoteApp) vc.Error!void {
         self.app.start() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => log.warn("{s}: RemoteApp: Hyprland does not answer yet ({t})", .{ self.conn.peer, err }),
+            else => log.warn("{s}: RemoteApp: compositor does not answer yet ({t})", .{ self.conn.peer, err }),
         };
     }
 
@@ -173,7 +174,7 @@ pub const RemoteApp = struct {
         try self.applyClient();
         _ = self.app.tracker.resync() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => log.warn("{s}: RemoteApp: no window list from Hyprland ({t})", .{ self.conn.peer, err }),
+            else => log.warn("{s}: RemoteApp: no window list from compositor ({t})", .{ self.conn.peer, err }),
         };
         self.batch.reset();
         try self.app.desktopSync(&self.batch);
@@ -322,7 +323,7 @@ pub const RemoteApp = struct {
     fn unlocking(self: *const RemoteApp) bool {
         if (self.conn.secret != null) return true;
         const d = self.conn.desktop orelse return false;
-        return d.unlocking != null;
+        return d.isUnlocking();
     }
 
     fn runPending(self: *RemoteApp, now: i64) vc.Error!void {
@@ -352,6 +353,9 @@ pub const RemoteApp = struct {
             _ = try self.app.tracker.tick(now_ms);
         }
         var next = now_ms + self.app.tracker.opts.resync_ms;
+        if (self.app.tracker.source == .kde) {
+            if (self.app.tracker.source.kde.nextNotifyFlushMs()) |due| next = @min(next, due);
+        }
         if (self.pending.items.len > 0) next = @min(next, now_ms + 100);
         if (self.empty_since) |since| next = @min(next, since + (self.conn.vc.opts.remoteapp_end_ms orelse 0));
         return next;
@@ -369,3 +373,22 @@ pub const RemoteApp = struct {
         try self.pushOrders(conn_mod.nowMs());
     }
 };
+
+test "server/remoteapp wanted enables KDE when live KWin bridge source is present" {
+    const kwin_bridge = @import("../session/kde/kwin_bridge.zig");
+    var c_val: Conn = undefined;
+    c_val.info_flags = rdp.info_rail;
+    c_val.desktop = null;
+    c_val.vc = .{};
+    c_val.vc.opts.remoteapp = true;
+
+    c_val.vc.opts.remoteapp_source = null;
+    try std.testing.expect(!wanted(&c_val));
+
+    var dummy_bridge: kwin_bridge.Bridge = undefined;
+    c_val.vc.opts.remoteapp_source = .{ .kde = &dummy_bridge };
+    try std.testing.expect(wanted(&c_val));
+
+    c_val.vc.opts.remoteapp = false;
+    try std.testing.expect(!wanted(&c_val));
+}

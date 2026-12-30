@@ -66,3 +66,10 @@
 #include <spa/param/format.h>
 #include <spa/pod/iter.h>
 #include <spa/utils/result.h>
+#include <systemd/sd-bus.h>
+#include <libei.h>
+#include <spa/param/video/raw.h>
+#include <spa/param/video/format.h>
+#include <spa/param/buffers.h>
+#include <spa/buffer/meta.h>
+#include <spa/pod/builder.h>

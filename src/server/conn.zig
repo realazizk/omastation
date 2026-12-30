@@ -33,8 +33,8 @@ const bulk = @import("../codec/bulk.zig");
 const multitransport = @import("multitransport.zig");
 const seat_mod = @import("seat.zig");
 const desktop_mod = @import("../session/desktop.zig");
+const backend_mod = @import("../session/backend.zig");
 const multimon = @import("../session/multimon.zig");
-const hypr = @import("../session/hypr.zig");
 const altdrag = @import("../session/altdrag.zig");
 const wl_capture = @import("../wl/capture.zig");
 const session_info = @import("session_info.zig");
@@ -59,7 +59,7 @@ pub const Error = error{
 
 /// Desktop takeover settings; null serves a test pattern instead.
 pub const DesktopConfig = struct {
-    ipc: hypr.Ipc,
+    backend: backend_mod.DesktopBackend,
     seat: *seat_mod.Seat,
     lock_command: []const u8 = "omarchy-system-lock",
     helper_socket: [:0]const u8 = "/run/omastation/helper.sock",
@@ -70,6 +70,8 @@ pub const DesktopConfig = struct {
     alt_drag: altdrag.Mode = .auto,
     binds_state_path: ?[:0]const u8 = null,
     console_state_path: ?[:0]const u8 = null,
+    kbd_state_path: ?[:0]const u8 = null,
+    repeat_state_path: ?[:0]const u8 = null,
     omarchy_blocks_paths: []const [:0]const u8 = &.{},
     blocks_state_path: ?[:0]const u8 = null,
     capture_backend: wl_capture.Backend = .ext,
@@ -787,9 +789,9 @@ pub const Conn = struct {
         self.width = size.width;
         self.height = size.height;
         if (self.desktop_cfg) |cfg| try self.enterDesktop(cfg);
-        self.bpp = self.client.sessionColorDepth();
         // RAIL capability sets only if RemoteApp can run (MS-RDPERP 3.3.5.1.3).
         self.remoteapp = remoteapp.wanted(self);
+        self.bpp = self.client.sessionColorDepthFor(self.vc.opts.graphics.rdpgfx and !self.remoteapp);
         if (self.info_flags & rdp.info_rail != 0) log.info("{s}: the client asks for RemoteApp: {s}", .{ self.peer, if (self.remoteapp) "RemoteApp session" else "not available, full desktop" });
         try self.sendIo(rdp.writeDemandActive, .{ self.serverCaps(), 0 });
         // Monitor Layout follows the Demand Active (MS-RDPBCGR 1.3.1.1 step 9).
@@ -848,6 +850,9 @@ pub const Conn = struct {
         };
         // Without FASTPATH_OUTPUT_SUPPORTED updates go slow-path (2.2.7.1.1).
         self.fastpath_output = cc.fastpathOutput();
+        if ((!self.vc.opts.graphics.rdpgfx or self.remoteapp) and (cc.bpp == 15 or cc.bpp == 16 or cc.bpp == 24) and cc.bpp < self.bpp) {
+            self.bpp = cc.bpp;
+        }
         legacy.onConfirmActive(self);
         pointer_mod.reset(&self.pointer, cc, self.fastpath_output);
         log.info("{s}: pointer caps: cache {d}/{d} color {d}, large 0x{x} -> up to {d}x{d}", .{
@@ -879,11 +884,14 @@ pub const Conn = struct {
             .require_fence = cfg.require_fence,
             .binds_state_path = cfg.binds_state_path,
             .console_state_path = cfg.console_state_path,
+            .kbd_state_path = cfg.kbd_state_path,
+            .repeat_state_path = cfg.repeat_state_path,
             .omarchy_blocks_paths = cfg.omarchy_blocks_paths,
             .blocks_state_path = cfg.blocks_state_path,
             .capture_backend = cfg.capture_backend,
             .cursor = cfg.cursor,
             .gpu_capture = cfg.gpu_capture,
+            .frame_interval_ms = self.vc.opts.frame_interval_ms,
             .layout = layout,
         };
         self.claim = seat_mod.Claim.init() catch return error.DesktopFailed;
@@ -899,7 +907,7 @@ pub const Conn = struct {
                 return error.DesktopFailed;
             };
         } else {
-            const d = try desktop_mod.Desktop.create(self.gpa, cfg.ipc, opts);
+            const d = try desktop_mod.Desktop.create(self.gpa, cfg.backend, opts);
             self.desktop = d;
             d.enter() catch |err| {
                 log.err("{s}: could not take the desktop remote: {t}", .{ self.peer, err });
@@ -960,7 +968,7 @@ pub const Conn = struct {
             if (self.desktop) |d| {
                 d.dispatch() catch |e| return self.compositorError(e);
                 try self.pumpDesktop(d);
-                try pointer_mod.pump(self, &d.cursor);
+                try pointer_mod.pump(self, d.cursorTracker());
             } else if (self.test_source) |src| {
                 try src.pump(src.ctx, self);
             } else if (self.animate) {
@@ -998,7 +1006,7 @@ pub const Conn = struct {
             if (self.pacing.retry_ms) |r| timeout = if (timeout < 0) @intCast(r) else @min(timeout, @as(c_int, @intCast(r)));
             timeout = flow.pollTimeout(self, timeout);
             if (more_input) timeout = 0;
-            if (d) |dd| if (dd.desk_activity) {
+            if (d) |dd| if (dd.hasDeskActivity()) {
                 timeout = 0;
             };
             self.notePass(pass_start);
@@ -1014,8 +1022,7 @@ pub const Conn = struct {
                 _ = dd.readHelper() catch dd.helperLost();
             };
             // Every pass: Desktop.helperCommand may read a desk report without the socket readable.
-            if (d) |dd| if (dd.desk_activity) {
-                dd.desk_activity = false;
+            if (d) |dd| if (dd.takeDeskActivity()) {
                 dd.deskWantsIn();
             };
             if (fds[4].revents != 0) if (d) |dd| dd.readEvents();
@@ -1257,7 +1264,7 @@ pub const Conn = struct {
                 self.established_ms = nowMs();
                 if (self.desktop) |d| {
                     // Hidden while the cursor is painted into frames, else its shape.
-                    try pointer_mod.pump(self, &d.cursor);
+                    try pointer_mod.pump(self, d.cursorTracker());
                     try self.flush();
                 } else {
                     try self.sendFullFrame();

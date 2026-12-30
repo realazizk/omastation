@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const c = @import("c");
+const pw_runtime = @import("../core/pipewire.zig");
 const bridge = @import("bridge.zig");
 const xch = @import("exchange.zig");
 const pod = @import("pod.zig");
@@ -129,8 +130,7 @@ pub const PipeWire = struct {
     pub fn create(gpa: Allocator, opts: Options) (Allocator.Error || error{Unavailable})!*PipeWire {
         const self = try gpa.create(PipeWire);
         errdefer gpa.destroy(self);
-        c.pw_init(null, null);
-        errdefer c.pw_deinit();
+        pw_runtime.ensureInit();
         const loop = c.pw_thread_loop_new("omastation-audio", null) orelse return error.Unavailable;
         errdefer c.pw_thread_loop_destroy(loop);
         if (c.pw_thread_loop_start(loop) < 0) return error.Unavailable;
@@ -156,7 +156,6 @@ pub const PipeWire = struct {
         c.pw_thread_loop_unlock(self.loop);
         c.pw_thread_loop_stop(self.loop);
         c.pw_thread_loop_destroy(self.loop);
-        c.pw_deinit();
         if (self.configured_source) |s| self.gpa.free(s);
         if (self.saved_source) |s| self.gpa.free(s);
         self.clearRecord();

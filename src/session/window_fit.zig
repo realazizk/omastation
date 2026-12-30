@@ -5,6 +5,7 @@
 //! windows on physical monitors are never changed.
 
 const std = @import("std");
+const types = @import("types.zig");
 const hypr = @import("hypr.zig");
 const multimon = @import("multimon.zig");
 
@@ -17,7 +18,7 @@ pub const Rect = struct {
     w: i32,
     h: i32,
 
-    pub fn of(c: hypr.ClientState) Rect {
+    pub fn of(c: types.ClientState) Rect {
         return .{ .x = c.x, .y = c.y, .w = c.width, .h = c.height };
     }
 
@@ -49,7 +50,7 @@ pub const Rect = struct {
 
 /// The monitor less its layer-shell exclusive zones (bars, docks). Hyprland reports the mode in
 /// pixels and everything else in logical pixels.
-pub fn workArea(m: hypr.MonitorState) ?Rect {
+pub fn workArea(m: types.MonitorState) ?Rect {
     if (m.disabled or !std.math.isFinite(m.scale) or m.scale <= 0) return null;
     const turned = m.transform % 2 == 1;
     const w = @floor(@as(f64, @floatFromInt(if (turned) m.height else m.width)) / m.scale);
@@ -76,24 +77,24 @@ fn clampStart(at: i32, lo: i32, room: i32, size: i32) i32 {
 }
 
 /// What this may change: mapped, shown, floating, neither fullscreen nor maximized, on a normal workspace.
-fn movable(c: hypr.ClientState) bool {
+fn movable(c: types.ClientState) bool {
     return c.mapped and !c.hidden and c.floating and c.fullscreen == 0 and c.width > 0 and c.height > 0 and
         !std.mem.startsWith(u8, c.workspace, "special:");
 }
 
 /// An enabled RDP output: physical monitors are never touched.
-fn remoteMonitor(monitors: []const hypr.MonitorState, id: i64) ?hypr.MonitorState {
+fn remoteMonitor(monitors: []const types.MonitorState, id: i64) ?types.MonitorState {
     for (monitors) |m| {
-        if (m.id == id) return if (hypr.isRdpOutput(m.name) and !m.disabled) m else null;
+        if (m.id == id) return if (types.isRdpOutput(m.name) and !m.disabled) m else null;
     }
     return null;
 }
 
 /// Inside the RDP outputs' work areas taken together: a window spanning two monitors is left there.
-fn covered(r: Rect, monitors: []const hypr.MonitorState) bool {
+fn covered(r: Rect, monitors: []const types.MonitorState) bool {
     var inside: i64 = 0;
     for (monitors) |m| {
-        if (!hypr.isRdpOutput(m.name)) continue;
+        if (!types.isRdpOutput(m.name)) continue;
         inside += r.overlap(workArea(m) orelse continue);
     }
     return inside == r.area();
@@ -127,7 +128,7 @@ pub const Memory = struct {
         mem.len = 0;
     }
 
-    fn find(mem: *Memory, c: hypr.ClientState) ?*Entry {
+    fn find(mem: *Memory, c: types.ClientState) ?*Entry {
         for (mem.entries[0..mem.len]) |*e| {
             if (e.address == c.address and e.stable_id == c.stable_id) return e;
         }
@@ -147,7 +148,7 @@ pub const Memory = struct {
     }
 
     /// Closed windows go (an address may be reused, the stable id tells).
-    fn prune(mem: *Memory, clients: []const hypr.ClientState) void {
+    fn prune(mem: *Memory, clients: []const types.ClientState) void {
         var i: usize = 0;
         while (i < mem.len) {
             const e = &mem.entries[i];
@@ -166,7 +167,7 @@ pub const Change = struct {
 };
 
 /// One pass over the floating windows on RDP outputs; `mem` follows what it changes.
-pub fn changes(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, clients: []const hypr.ClientState, mem: *Memory, pass: Pass) error{OutOfMemory}![]Change {
+pub fn changes(arena: std.mem.Allocator, monitors: []const types.MonitorState, clients: []const types.ClientState, mem: *Memory, pass: Pass) error{OutOfMemory}![]Change {
     mem.prune(clients);
     var out: std.ArrayList(Change) = .empty;
     for (clients) |c| {
@@ -199,8 +200,7 @@ pub fn changes(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, cl
     return out.toOwnedSlice(arena);
 }
 
-/// Hyprland applies monitor rules asynchronously: fitting to a superseded mode or scale would be wrong.
-pub fn settled(session: *const multimon.SessionPlan, monitors: []const hypr.MonitorState) bool {
+pub fn settled(session: *const multimon.SessionPlan, monitors: []const types.MonitorState) bool {
     for (session.outputs[0..session.count]) |*o| {
         const m = for (monitors) |m| {
             if (std.mem.eql(u8, m.name, o.name())) break m;
@@ -212,18 +212,17 @@ pub fn settled(session: *const multimon.SessionPlan, monitors: []const hypr.Moni
     return true;
 }
 
-/// One pass: error.NotSettled while Hyprland still shows another mode than `session` plans.
-pub fn run(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, session: *const multimon.SessionPlan, mem: *Memory, pass: Pass) (hypr.Error || error{NotSettled})!void {
+pub fn runWith(ctx: anytype, gpa: std.mem.Allocator, session: *const multimon.SessionPlan, mem: *Memory, pass: Pass) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const monitors = try hypr.monitors(ipc, a);
+    const monitors = try ctx.monitors(a);
     if (!settled(session, monitors)) return error.NotSettled;
-    const list = try changes(a, monitors, try hypr.clients(ipc, a), mem, pass);
+    const list = try changes(a, monitors, try ctx.clients(a), mem, pass);
     var done: usize = 0;
     for (list) |ch| {
         // A window may close meanwhile: the others still go.
-        apply(ipc, gpa, ch) catch |err| {
+        ctx.apply(gpa, ch) catch |err| {
             log.warn("window 0x{x} not fitted: {t}", .{ ch.address, err });
             continue;
         };
@@ -232,11 +231,26 @@ pub fn run(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, session: *const multimo
     if (done != 0) log.info("{t} pass: {d} floating window(s) fitted to the RDP work area", .{ pass, done });
 }
 
-fn apply(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, ch: Change) (hypr.Error || error{NoSpaceLeft})!void {
-    var buf: [256]u8 = undefined;
-    // Hyprland resizes a float about its center: the move comes after.
-    if (ch.resize) try ipc.command(gpa, try hypr.formatResizeWindowPixel(&buf, ch.address, ch.to.w, ch.to.h));
-    try ipc.command(gpa, try hypr.formatMoveWindowPixel(&buf, ch.address, ch.to.x, ch.to.y));
+const HyprRunner = struct {
+    ipc: *const hypr.Ipc,
+
+    fn monitors(r: HyprRunner, a: std.mem.Allocator) hypr.Error![]types.MonitorState {
+        return hypr.monitors(r.ipc, a);
+    }
+
+    fn clients(r: HyprRunner, a: std.mem.Allocator) hypr.Error![]types.ClientState {
+        return hypr.clients(r.ipc, a);
+    }
+
+    fn apply(r: HyprRunner, gpa: std.mem.Allocator, ch: Change) (hypr.Error || error{NoSpaceLeft})!void {
+        var buf: [256]u8 = undefined;
+        if (ch.resize) try r.ipc.command(gpa, try hypr.formatResizeWindowPixel(&buf, ch.address, ch.to.w, ch.to.h));
+        try r.ipc.command(gpa, try hypr.formatMoveWindowPixel(&buf, ch.address, ch.to.x, ch.to.y));
+    }
+};
+
+pub fn run(ipc: *const hypr.Ipc, gpa: std.mem.Allocator, session: *const multimon.SessionPlan, mem: *Memory, pass: Pass) (hypr.Error || error{NotSettled})!void {
+    return runWith(HyprRunner{ .ipc = ipc }, gpa, session, mem, pass);
 }
 
 /// When to fit: each display change starts over, so a live resize fits once, after the last step.
@@ -285,15 +299,15 @@ pub const Schedule = struct {
 
 const testing = std.testing;
 
-fn rdp(id: i64, name: []const u8, x: i32, w: u32, h: u32, scale: f64) hypr.MonitorState {
+fn rdp(id: i64, name: []const u8, x: i32, w: u32, h: u32, scale: f64) types.MonitorState {
     return .{ .id = id, .name = name, .width = w, .height = h, .refresh = 60, .x = x, .y = 0, .scale = scale, .transform = 0, .disabled = false, .workspace = "1" };
 }
 
-fn float(address: u64, monitor: i64, r: Rect) hypr.ClientState {
+fn float(address: u64, monitor: i64, r: Rect) types.ClientState {
     return .{ .address = address, .stable_id = address + 100, .floating = true, .monitor = monitor, .workspace = "1", .x = r.x, .y = r.y, .width = r.w, .height = r.h };
 }
 
-fn onlyChange(arena: std.mem.Allocator, monitors: []const hypr.MonitorState, clients: []const hypr.ClientState, mem: *Memory, pass: Pass) !?Change {
+fn onlyChange(arena: std.mem.Allocator, monitors: []const types.MonitorState, clients: []const types.ClientState, mem: *Memory, pass: Pass) !?Change {
     const list = try changes(arena, monitors, clients, mem, pass);
     try testing.expect(list.len <= 1);
     return if (list.len == 1) list[0] else null;
@@ -329,7 +343,7 @@ test "2K to portrait: off-screen windows come back, oversized ones shrink only w
     const a = arena.allocator();
     var portrait = rdp(1, "RDP-1", 1920, 656, 1280, 1);
     portrait.reserved = .{ 0, 32, 0, 0 };
-    const ms = [_]hypr.MonitorState{portrait};
+    const ms = [_]types.MonitorState{portrait};
     var mem: Memory = .{};
     // Right of the output, as it was on the 2560-wide one.
     var ch = (try onlyChange(a, &ms, &.{float(1, 1, .{ .x = 3900, .y = 900, .w = 600, .h = 500 })}, &mem, .size)).?;
@@ -374,7 +388,7 @@ test "tiled, fullscreen, maximized, hidden, unmapped, scratchpad and desk window
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const ms = [_]hypr.MonitorState{ rdp(1, "RDP-1", 0, 400, 800, 1), rdp(2, "DP-1", 400, 3840, 2160, 1) };
+    const ms = [_]types.MonitorState{ rdp(1, "RDP-1", 0, 400, 800, 1), rdp(2, "DP-1", 400, 3840, 2160, 1) };
     var mem: Memory = .{};
     const w = float(1, 1, .{ .x = 1500, .y = 100, .w = 1000, .h = 1000 });
     try testing.expect(try onlyChange(a, &ms, &.{w}, &mem, .size) != null);
@@ -408,7 +422,7 @@ test "the place pass keeps the app's minimum and pins an oversized window to the
     const a = arena.allocator();
     var portrait = rdp(1, "RDP-1", 1920, 656, 1280, 1);
     portrait.reserved = .{ 0, 32, 0, 0 };
-    const ms = [_]hypr.MonitorState{portrait};
+    const ms = [_]types.MonitorState{portrait};
     var mem: Memory = .{};
     var w = float(1, 1, .{ .x = 3900, .y = 300, .w = 1000, .h = 1500 });
     const shrunk = (try onlyChange(a, &ms, &.{w}, &mem, .size)).?;
@@ -430,9 +444,9 @@ test "a window this shrank grows back when the screen does, by as much as fits" 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const big = [_]hypr.MonitorState{rdp(7, "RDP-1", 2400, 3840, 2160, 1.5)}; // 2560x1440
-    const phone = [_]hypr.MonitorState{rdp(7, "RDP-1", 2400, 1080, 2340, 3)}; // 360x780
-    const mid = [_]hypr.MonitorState{rdp(7, "RDP-1", 2400, 1600, 1000, 1)};
+    const big = [_]types.MonitorState{rdp(7, "RDP-1", 2400, 3840, 2160, 1.5)};
+    const phone = [_]types.MonitorState{rdp(7, "RDP-1", 2400, 1080, 2340, 3)};
+    const mid = [_]types.MonitorState{rdp(7, "RDP-1", 2400, 1600, 1000, 1)};
     const home: Rect = .{ .x = 2400 + 900, .y = 300, .w = 1200, .h = 800 };
     var mem: Memory = .{};
 
@@ -456,8 +470,8 @@ test "a window moved, resized, closed or sent to another output since is not gro
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const big = [_]hypr.MonitorState{rdp(7, "RDP-1", 0, 2560, 1440, 1)};
-    const small = [_]hypr.MonitorState{rdp(7, "RDP-1", 0, 800, 600, 1)};
+    const big = [_]types.MonitorState{rdp(7, "RDP-1", 0, 2560, 1440, 1)};
+    const small = [_]types.MonitorState{rdp(7, "RDP-1", 0, 800, 600, 1)};
     const home: Rect = .{ .x = 1000, .y = 500, .w = 1200, .h = 800 };
     var mem: Memory = .{};
 
@@ -483,7 +497,7 @@ test "a window moved, resized, closed or sent to another output since is not gro
 
     // Now on another output (removed and created again: another monitor id).
     _ = try onlyChange(a, &small, &.{float(1, 7, home)}, &mem, .size);
-    const again = [_]hypr.MonitorState{rdp(8, "RDP-1", 0, 2560, 1440, 1)};
+    const again = [_]types.MonitorState{rdp(8, "RDP-1", 0, 2560, 1440, 1)};
     try testing.expect(try onlyChange(a, &again, &.{float(1, 8, shrunk)}, &mem, .size) == null);
     try testing.expectEqual(@as(usize, 0), mem.len);
 
@@ -523,7 +537,7 @@ test "a window across two RDP outputs stays while their work areas hold it, else
     left.reserved = .{ 0, 30, 0, 0 };
     var right = rdp(2, "RDP-2", 1920, 1920, 1080, 1);
     right.reserved = .{ 0, 30, 0, 0 };
-    const ms = [_]hypr.MonitorState{ left, right };
+    const ms = [_]types.MonitorState{ left, right };
     var mem: Memory = .{};
     const across = float(1, 1, .{ .x = 1500, .y = 100, .w = 1000, .h = 700 });
     try testing.expect(try onlyChange(a, &ms, &.{across}, &mem, .size) == null);
@@ -540,8 +554,8 @@ test "memory full: windows are still fitted, just not grown back" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const small = [_]hypr.MonitorState{rdp(1, "RDP-1", 0, 800, 600, 1)};
-    var clients: [Memory.capacity + 1]hypr.ClientState = undefined;
+    const small = [_]types.MonitorState{rdp(1, "RDP-1", 0, 800, 600, 1)};
+    var clients: [Memory.capacity + 1]types.ClientState = undefined;
     for (&clients, 0..) |*c, i| c.* = float(i + 1, 1, .{ .x = 0, .y = 0, .w = 1000, .h = 1000 });
     var mem: Memory = .{};
     const list = try changes(a, &small, &clients, &mem, .size);
@@ -555,7 +569,7 @@ test "settled: every planned output in its planned mode, position and scale" {
         o.* = .{ .monitor = @intCast(i), .width = 2560, .height = 1440, .scale_k = 180, .x = @intCast(2400 + 1706 * i), .y = 0, .origin_x = 0, .origin_y = 0 };
         o.name_len = @intCast((try multimon.outputName(&o.name_buf, i)).len);
     }
-    var ms = [_]hypr.MonitorState{ rdp(1, "DP-1", 0, 3840, 2160, 1.6), rdp(2, "RDP-1", 2400, 2560, 1440, 1.5), rdp(3, "RDP-2", 4106, 2560, 1440, 1.5) };
+    var ms = [_]types.MonitorState{ rdp(1, "DP-1", 0, 3840, 2160, 1.6), rdp(2, "RDP-1", 2400, 2560, 1440, 1.5), rdp(3, "RDP-2", 4106, 2560, 1440, 1.5) };
     try testing.expect(settled(&plan, &ms));
     ms[2].scale = 1.25; // the rule not applied yet
     try testing.expect(!settled(&plan, &ms));
@@ -595,4 +609,44 @@ test "schedule: debounced, retried while unsettled, size then place, given up in
     s.request(0);
     s.cancel();
     try testing.expect(s.due(100_000) == null);
+}
+
+test "runWith: generic backend adapter fits settled monitors and reports NotSettled otherwise" {
+    const Mock = struct {
+        monitors_list: []const types.MonitorState,
+        clients_list: []const types.ClientState,
+        applied: usize = 0,
+        last: ?Change = null,
+
+        fn monitors(m: *@This(), _: std.mem.Allocator) error{OutOfMemory}![]types.MonitorState {
+            return @constCast(m.monitors_list);
+        }
+
+        fn clients(m: *@This(), _: std.mem.Allocator) error{OutOfMemory}![]types.ClientState {
+            return @constCast(m.clients_list);
+        }
+
+        fn apply(m: *@This(), _: std.mem.Allocator, ch: Change) error{OutOfMemory}!void {
+            m.applied += 1;
+            m.last = ch;
+        }
+    };
+
+    var plan: multimon.SessionPlan = .{ .count = 1 };
+    plan.outputs[0] = .{ .monitor = 0, .width = 800, .height = 600, .scale_k = 120, .x = 0, .y = 0, .origin_x = 0, .origin_y = 0 };
+    plan.outputs[0].name_len = @intCast((try multimon.outputName(&plan.outputs[0].name_buf, 0)).len);
+
+    var mem: Memory = .{};
+    const unsettled_ms = [_]types.MonitorState{rdp(1, "RDP-1", 0, 1920, 1080, 1)};
+    const settled_ms = [_]types.MonitorState{rdp(1, "RDP-1", 0, 800, 600, 1)};
+    const cls = [_]types.ClientState{float(42, 1, .{ .x = 900, .y = 50, .w = 400, .h = 300 })};
+
+    var m_unsettled: Mock = .{ .monitors_list = &unsettled_ms, .clients_list = &cls };
+    try testing.expectError(error.NotSettled, runWith(&m_unsettled, testing.allocator, &plan, &mem, .size));
+    try testing.expectEqual(@as(usize, 0), m_unsettled.applied);
+
+    var m_settled: Mock = .{ .monitors_list = &settled_ms, .clients_list = &cls };
+    try runWith(&m_settled, testing.allocator, &plan, &mem, .size);
+    try testing.expectEqual(@as(usize, 1), m_settled.applied);
+    try testing.expectEqualDeep(Rect{ .x = 400, .y = 50, .w = 400, .h = 300 }, m_settled.last.?.to);
 }

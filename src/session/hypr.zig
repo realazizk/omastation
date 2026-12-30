@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const c = @import("c");
+const types = @import("types.zig");
 
 const log = std.log.scoped(.hypr);
 
@@ -171,30 +172,7 @@ fn nowMs() i64 {
     return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
 }
 
-pub const MonitorState = struct {
-    name: []const u8,
-    width: u32,
-    height: u32,
-    refresh: f64,
-    x: i32,
-    y: i32,
-    scale: f64,
-    transform: u8,
-    disabled: bool,
-    workspace: []const u8,
-    workspace_id: i64 = 0,
-    focused: bool = false,
-    dpms: bool = true,
-    /// Monitor id (what `j/clients` reports as a window's "monitor").
-    id: i64 = -1,
-    /// Special workspace shown over the active one (empty name: none).
-    special_workspace: []const u8 = "",
-    special_workspace_id: i64 = 0,
-    /// Layer-shell exclusive zones (bars, docks) in logical pixels: left, top, right, bottom.
-    reserved: [4]i32 = @splat(0),
-    /// Make, model and serial ("" for headless outputs).
-    description: []const u8 = "",
-};
+pub const MonitorState = types.MonitorState;
 
 /// Must be a JSON number: std.json also parses strings with parseFloat, which can panic.
 pub fn JsonNum(comptime T: type) type {
@@ -293,9 +271,7 @@ pub fn monitors(ipc: *const Ipc, arena: std.mem.Allocator) Error![]MonitorState 
 }
 
 /// Outputs this server creates (never treated as physical).
-pub fn isRdpOutput(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "RDP-");
-}
+pub const isRdpOutput = types.isRdpOutput;
 
 /// Hyprland's built-in placeholder when no real output is enabled.
 pub fn isFallback(name: []const u8) bool {
@@ -331,34 +307,7 @@ pub fn workspaces(ipc: *const Ipc, arena: std.mem.Allocator) Error![]WorkspaceSt
 }
 
 /// One `j/clients` entry; geometry is the layout's goal in global logical coordinates, no border.
-pub const ClientState = struct {
-    /// The window's address: event data and `address:0x...` selectors.
-    address: u64,
-    /// Tells a new window from an old one at a reused address.
-    stable_id: u64 = 0,
-    mapped: bool = true,
-    /// Grouped windows other than the group's current tab.
-    hidden: bool = false,
-    x: i32 = 0,
-    y: i32 = 0,
-    width: i32 = 0,
-    height: i32 = 0,
-    workspace_id: i64 = 0,
-    workspace: []const u8 = "",
-    floating: bool = false,
-    monitor: i64 = -1,
-    class: []const u8 = "",
-    title: []const u8 = "",
-    initial_class: []const u8 = "",
-    initial_title: []const u8 = "",
-    pid: i64 = 0,
-    xwayland: bool = false,
-    pinned: bool = false,
-    /// 0 none, 1 maximized, 2 fullscreen.
-    fullscreen: u8 = 0,
-    /// Position in the focus history, 0 = most recently focused.
-    focus_history_id: i64 = -1,
-};
+pub const ClientState = types.ClientState;
 
 const JsonClient = struct {
     address: JsonStr,

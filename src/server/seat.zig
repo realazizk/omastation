@@ -432,9 +432,10 @@ test "takeover hands the desktop to the newest connection" {
     try std.testing.expectError(error.SeatBusy, seat.acquire(&b, 100));
     try std.testing.expect(a.take());
 
-    var fake: Desktop = undefined;
-    fake.entered = true; // in remote mode (Desktop.handable)
-    fake.desk_owns = false;
+    var fake_hypr: @import("../session/hypr_desktop.zig").HyprDesktop = undefined;
+    fake_hypr.entered = true;
+    fake_hypr.desk_owns = false;
+    var fake: Desktop = .{ .gpa = std.testing.allocator, .impl = .{ .hypr = &fake_hypr } };
     const T = struct {
         fn run(st: *Seat, owner: *Claim, d: *Desktop) void {
             var pfd: c.struct_pollfd = .{ .fd = owner.fd, .events = c.POLLIN, .revents = 0 };

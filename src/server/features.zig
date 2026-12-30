@@ -6,7 +6,7 @@ const std = @import("std");
 const channels = @import("channels.zig");
 const codec_policy = @import("codec_policy.zig");
 const vc = @import("vc.zig");
-const hypr = @import("../session/hypr.zig");
+const backend_mod = @import("../session/backend.zig");
 const xdg = @import("../session/xdg.zig");
 const audio_mod = @import("../audio/audio.zig");
 const rdpsnd = @import("../channel/rdpsnd.zig");
@@ -84,8 +84,7 @@ pub const Options = struct {
     remoteapp_launcher: []const []const u8 = &.{},
     /// $PATH the programs of Execute requests are checked against.
     remoteapp_path: ?[]const u8 = null,
-    /// Hyprland to follow without a desktop session (test-pattern mode); null: RemoteApp needs --desktop.
-    remoteapp_ipc: ?hypr.Ipc = null,
+    remoteapp_source: ?backend_mod.WindowSource = null,
     /// A RemoteApp session ends this long after its last window closed; null: never.
     remoteapp_end_ms: ?u32 = 5_000,
     /// Shared UDP front end; null: no multitransport.

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Omastation RDP Server
+Exec=/usr/bin/omastation
+NoDisplay=true
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,kde_output_management_v2,kde_output_device_v2,kde_output_device_registry_v2,org_kde_kwin_dpms_manager,ext_data_control_manager_v1
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.EIS.RemoteDesktop

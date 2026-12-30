@@ -5,6 +5,8 @@ const std = @import("std");
 const c = @import("c");
 const hypr = @import("hypr.zig");
 const console = @import("console.zig");
+const backend = @import("backend.zig");
+const kwin_bridge = @import("kde/kwin_bridge.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.toplevels);
@@ -267,10 +269,9 @@ pub fn build(arena: Allocator, clients: []const hypr.ClientState, monitors: []co
     return .{ .windows = windows, .active = focused };
 }
 
-/// Follows Hyprland's event socket; a periodic resync catches geometry changes, which send no event.
 pub const Tracker = struct {
     gpa: Allocator,
-    ipc: hypr.Ipc,
+    source: backend.WindowSource,
     opts: Options,
     /// Owns `model`, `outputs` and their strings.
     arena: std.heap.ArenaAllocator,
@@ -288,9 +289,14 @@ pub const Tracker = struct {
     generation: u64 = 0,
     failures: u32 = 0,
     events_missing: bool = false,
+    last_bridge_gen: u64 = 0,
 
     pub fn init(gpa: Allocator, ipc: hypr.Ipc, opts: Options) Tracker {
-        return .{ .gpa = gpa, .ipc = ipc, .opts = opts, .arena = .init(gpa) };
+        return initSource(gpa, .{ .hypr = ipc }, opts);
+    }
+
+    pub fn initSource(gpa: Allocator, source: backend.WindowSource, opts: Options) Tracker {
+        return .{ .gpa = gpa, .source = source, .opts = opts, .arena = .init(gpa) };
     }
 
     pub fn deinit(t: *Tracker) void {
@@ -301,7 +307,10 @@ pub const Tracker = struct {
     /// Subscribes to events before the first snapshot so none are missed.
     pub fn start(t: *Tracker) Error!void {
         t.started = true;
-        t.connectEvents();
+        switch (t.source) {
+            .hypr => t.connectEvents(),
+            .kde => {},
+        }
         t.dirty = true;
         _ = try t.resync();
     }
@@ -315,8 +324,12 @@ pub const Tracker = struct {
     }
 
     fn connectEvents(t: *Tracker) void {
+        const ipc = switch (t.source) {
+            .hypr => |*ipc| ipc,
+            .kde => return,
+        };
         if (t.events_fd >= 0) return;
-        t.events_fd = t.ipc.connectEvents() catch -1;
+        t.events_fd = ipc.connectEvents() catch -1;
         t.events_len = 0;
         t.events_skip = false;
         if (t.events_fd >= 0) {
@@ -328,11 +341,27 @@ pub const Tracker = struct {
     }
 
     pub fn eventsFd(t: *const Tracker) c_int {
-        return t.events_fd;
+        return switch (t.source) {
+            .hypr => t.events_fd,
+            .kde => |bridge| bridge.bus.fd(),
+        };
     }
 
     /// Non-blocking; true if the model changed.
     pub fn readEvents(t: *Tracker) error{OutOfMemory}!bool {
+        switch (t.source) {
+            .kde => |bridge| {
+                _ = bridge.bus.process() catch {};
+                if (t.dirty or bridge.currentGeneration() != t.last_bridge_gen) {
+                    return t.rebuildKde(bridge) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => false,
+                    };
+                }
+                return false;
+            },
+            .hypr => {},
+        }
         var changed = false;
         while (t.events_fd >= 0) {
             const n = c.recv(t.events_fd, t.events_buf[t.events_len..].ptr, t.events_buf.len - t.events_len, c.MSG_DONTWAIT);
@@ -406,9 +435,35 @@ pub const Tracker = struct {
         }
     }
 
-    /// True if the model changed; Hyprland errors keep the last model and are retried.
     pub fn tick(t: *Tracker, now_ms: i64) error{OutOfMemory}!bool {
         if (!t.started) return false;
+        switch (t.source) {
+            .kde => |bridge| {
+                bridge.tick(now_ms);
+                if (t.dirty or bridge.currentGeneration() != t.last_bridge_gen) {
+                    t.last_resync_ms = now_ms;
+                    return t.rebuildKde(bridge) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => false,
+                    };
+                }
+                if (!bridge.has_snapshot) {
+                    const due = t.last_resync_ms == null or now_ms - t.last_resync_ms.? >= t.opts.resync_ms;
+                    if (!due) return false;
+                    t.last_resync_ms = now_ms;
+                    return t.resync() catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
+                            if (t.failures == 0) log.warn("window resync failed: {t}", .{err});
+                            t.failures += 1;
+                            return false;
+                        },
+                    };
+                }
+                return false;
+            },
+            .hypr => {},
+        }
         const due = t.dirty or t.last_resync_ms == null or now_ms - t.last_resync_ms.? >= t.opts.resync_ms;
         if (!due) return false;
         t.last_resync_ms = now_ms;
@@ -425,15 +480,56 @@ pub const Tracker = struct {
     }
 
     pub fn resync(t: *Tracker) Error!bool {
+        switch (t.source) {
+            .kde => |bridge| {
+                if (bridge.script_loaded or bridge.parked_call != null) {
+                    bridge.refreshSnapshot(2000) catch |err| return mapBridgeErr(err);
+                }
+                return t.rebuildKde(bridge) catch |err| return mapBridgeErr(err);
+            },
+            .hypr => |*ipc| {
+                var next = std.heap.ArenaAllocator.init(t.gpa);
+                errdefer next.deinit();
+                const a = next.allocator();
+                const cls = try hypr.clients(ipc, a);
+                const mons = try hypr.monitors(ipc, a);
+                const active = try hypr.activeWindow(ipc, a);
+                const model = try build(a, cls, mons, active, t.opts);
+                const outputs = try placeOutputs(a, mons, t.opts.outputs);
+                t.dirty = false;
+                if (t.failures > 0) log.info("window resync works again", .{});
+                t.failures = 0;
+                const changed = !model.eql(&t.model) or !samePlacement(outputs, t.outputs);
+                t.arena.deinit();
+                t.arena = next;
+                t.model = model;
+                t.outputs = outputs;
+                if (changed) t.generation += 1;
+                return changed;
+            },
+        }
+    }
+
+    fn rebuildKde(t: *Tracker, bridge: *const kwin_bridge.Bridge) kwin_bridge.Error!bool {
         var next = std.heap.ArenaAllocator.init(t.gpa);
         errdefer next.deinit();
         const a = next.allocator();
-        const cls = try hypr.clients(&t.ipc, a);
-        const mons = try hypr.monitors(&t.ipc, a);
-        const active = try hypr.activeWindow(&t.ipc, a);
-        const model = try build(a, cls, mons, active, t.opts);
-        const outputs = try placeOutputs(a, mons, t.opts.outputs);
+        const snap = bridge.currentSnapshot();
+        const model = try kwin_bridge.buildToplevelModel(a, snap, t.opts.outputs);
+        for (model.windows) |*w| {
+            w.title = try a.dupe(u8, w.title);
+            w.class = try a.dupe(u8, w.class);
+            w.initial_class = try a.dupe(u8, w.initial_class);
+            w.workspace = try a.dupe(u8, w.workspace);
+        }
+        const outputs = try kwin_bridge.placeOutputs(a, snap, t.opts.outputs);
+        for (outputs) |*p| {
+            p.monitor.name = try a.dupe(u8, p.monitor.name);
+            p.monitor.workspace = try a.dupe(u8, p.monitor.workspace);
+            p.monitor.special_workspace = try a.dupe(u8, p.monitor.special_workspace);
+        }
         t.dirty = false;
+        t.last_bridge_gen = bridge.currentGeneration();
         if (t.failures > 0) log.info("window resync works again", .{});
         t.failures = 0;
         const changed = !model.eql(&t.model) or !samePlacement(outputs, t.outputs);
@@ -443,6 +539,13 @@ pub const Tracker = struct {
         t.outputs = outputs;
         if (changed) t.generation += 1;
         return changed;
+    }
+
+    fn mapBridgeErr(err: kwin_bridge.Error) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.IpcFailed,
+        };
     }
 
     pub fn output(t: *const Tracker, index: usize) ?Placed {

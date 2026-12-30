@@ -1,119 +1,91 @@
 #!/bin/sh
-# ExecStopPost of omastation.service: unloads the plugin and, if omastation
-# stopped mid-session, undoes what it changed (state in $XDG_RUNTIME_DIR/omastation):
-# key bindings, Option + drag bindings, muted speakers, the default source,
-# drive mounts, the RDP outputs (locking the session before the monitors come back).
 rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 state=$rt/omastation
+nl='
+'
 
-# The plugin: the recorded copy, any other copy, and the package's path.
-record=$state/plugin-loaded
-if [ -f "$record" ]; then
-	IFS= read -r loaded <"$record" || loaded=
-	case $loaded in
-	*[[:space:]]*) ;;
-	/*) hyprctl plugin unload "$loaded" >/dev/null 2>&1 ;;
-	esac
-	rm -f "$record"
+if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+	cfgdir=$XDG_CONFIG_HOME
+elif [ -n "${HOME:-}" ]; then
+	cfgdir=$HOME/.config
+else
+	cfgdir=
 fi
-for copy in "$state"/plugin/omastation-plugin-*.so; do
-	[ -f "$copy" ] || continue
-	hyprctl plugin unload "$copy" >/dev/null 2>&1
-	rm -f "$copy"
-done
-hyprctl plugin unload /usr/lib/omastation/omastation-plugin.so >/dev/null 2>&1
-# Key bindings and key repeat back on for omastation's virtual keyboards.
-rate=$(hyprctl -j getoption input:repeat_rate 2>/dev/null | jq -r '.int // 25' 2>/dev/null)
-case $rate in '' | *[!0-9]*) rate=25 ;; esac
-delay=$(hyprctl -j getoption input:repeat_delay 2>/dev/null | jq -r '.int // 600' 2>/dev/null)
-case $delay in '' | *[!0-9]*) delay=600 ;; esac
-for n in "" -1 -2 -3 -4 -5 -6 -7 -8; do
-	hyprctl eval "hl.device({ name = \"hl-virtual-keyboard-omastation$n\", keybinds = true, repeat_rate = $rate, repeat_delay = $delay })" >/dev/null 2>&1
-done
 
-binds=$state/alt-drag-binds
-if [ -f "$binds" ]; then
-	while IFS= read -r keys; do
-		case $keys in
-		*mouse:*) ;;
-		*) continue ;;
+recover_shared() {
+	muted=$state/desk-muted
+	if [ -f "$muted" ]; then
+		echo "omastation stopped during a remote session: unmuting the desk's speakers" >&2
+		left=0
+		while IFS= read -r sink; do
+			[ -n "$sink" ] || continue
+			node=$(pw-dump 2>/dev/null | jq -r --arg n "$sink" '.[] | select(.info.props["node.name"] == $n) | .id' | head -1)
+			[ -n "$node" ] || continue
+			i=0
+			while [ $i -lt 5 ]; do
+				wpctl set-mute "$node" 1 >/dev/null 2>&1
+				wpctl set-mute "$node" 0 >/dev/null 2>&1
+				sleep 0.2
+				case $(wpctl get-volume "$node" 2>/dev/null) in
+				*MUTED*) i=$((i + 1)) ;;
+				*) break ;;
+				esac
+			done
+			if [ $i -ge 5 ]; then
+				echo "the desk's speakers ($sink) still read muted" >&2
+				left=1
+			fi
+		done <"$muted"
+		[ $left -eq 0 ] && rm -f "$muted"
+	fi
+
+	micdef=$state/mic-default
+	if [ -f "$micdef" ]; then
+		key=default.configured.audio.source
+		cur=$(pw-metadata 0 "$key" 2>/dev/null | sed -n "s/.*key:'$key' value:'\([^']*\)'.*/\1/p")
+		case $cur in
+		*omastation_microphone*)
+			echo "omastation stopped with its microphone the default source: putting the previous one back" >&2
+			prev=$(cat "$micdef")
+			if [ -n "$prev" ]; then
+				pw-metadata 0 "$key" "$prev" Spa:String:JSON >/dev/null 2>&1
+			else
+				pw-metadata -d 0 "$key" >/dev/null 2>&1
+			fi
+			;;
 		esac
-		case $keys in
-		*'"'* | *'\'*) continue ;;
-		esac
-		hyprctl eval "hl.unbind(\"$keys\")" >/dev/null 2>&1
-	done <"$binds"
-	rm -f "$binds"
-fi
+		rm -f "$micdef"
+	fi
 
-# Unmute exactly the sinks omastation muted. A sound card's sink is muted on its card's Route:
-# its node can read unmuted while the Route is still muted, and then "set-mute 0" does nothing,
-# so each sink is muted and unmuted again. The record stays until every sink reads unmuted,
-# for the next stop to try again.
-muted=$state/desk-muted
-if [ -f "$muted" ]; then
-	echo "omastation stopped during a remote session: unmuting the desk's speakers" >&2
-	left=0
-	while IFS= read -r sink; do
-		[ -n "$sink" ] || continue
-		node=$(pw-dump 2>/dev/null | jq -r --arg n "$sink" '.[] | select(.info.props["node.name"] == $n) | .id' | head -1)
-		[ -n "$node" ] || continue
-		i=0
-		while [ $i -lt 5 ]; do
-			wpctl set-mute "$node" 1 >/dev/null 2>&1
-			wpctl set-mute "$node" 0 >/dev/null 2>&1
-			sleep 0.2
-			case $(wpctl get-volume "$node" 2>/dev/null) in
-			*MUTED*) i=$((i + 1)) ;;
-			*) break ;;
-			esac
-		done
-		if [ $i -ge 5 ]; then
-			echo "the desk's speakers ($sink) still read muted" >&2
-			left=1
-		fi
-	done <"$muted"
-	[ $left -eq 0 ] && rm -f "$muted"
-fi
-
-# Put the previous default source back if it still names omastation's microphone.
-micdef=$state/mic-default
-if [ -f "$micdef" ]; then
-	key=default.configured.audio.source
-	cur=$(pw-metadata 0 "$key" 2>/dev/null | sed -n "s/.*key:'$key' value:'\([^']*\)'.*/\1/p")
-	case $cur in
-	*omastation_microphone*)
-		echo "omastation stopped with its microphone the default source: putting the previous one back" >&2
-		prev=$(cat "$micdef")
-		if [ -n "$prev" ]; then
-			pw-metadata 0 "$key" "$prev" Spa:String:JSON >/dev/null 2>&1
-		else
-			pw-metadata -d 0 "$key" >/dev/null 2>&1
-		fi
-		;;
-	esac
-	rm -f "$micdef"
-fi
-
-# FUSE mounts (drives, clipboard files) that outlived omastation, and their links.
-grep -E ' fuse(\.[a-z]+)? ' /proc/mounts | while read -r _ mnt _; do
-	case $mnt in
-	"$state"/*) fusermount3 -u -z "$(printf '%b' "$mnt")" 2>/dev/null ;;
-	esac
-done
-for d in "$state"/drives/* "$state"/clipboard/*; do
-	[ -d "$d" ] && rmdir "$d" 2>/dev/null
-done
-links=${HOME:-}/RDP\ Drives
-if [ -n "${HOME:-}" ] && [ -d "$links" ]; then
-	for l in "$links"/*; do
-		[ -L "$l" ] || continue
-		case $(readlink "$l") in
-		"$state"/drives/*) rm -f "$l" ;;
+	grep -E ' fuse(\.[a-z]+)? ' /proc/mounts | while read -r _ mnt _; do
+		case $mnt in
+		"$state"/*) fusermount3 -u -z "$(printf '%b' "$mnt")" 2>/dev/null ;;
 		esac
 	done
-	rmdir "$links" 2>/dev/null
-fi
+	for d in "$state"/drives/* "$state"/clipboard/*; do
+		[ -d "$d" ] && rmdir "$d" 2>/dev/null
+	done
+	links=${HOME:-}/RDP\ Drives
+	if [ -n "${HOME:-}" ] && [ -d "$links" ]; then
+		for l in "$links"/*; do
+			[ -L "$l" ] || continue
+			case $(readlink "$l") in
+			"$state"/drives/*) rm -f "$l" ;;
+			esac
+		done
+		rmdir "$links" 2>/dev/null
+	fi
+}
+
+has_hyprland() {
+	[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && return 0
+	[ -e "$state/console-restore" ] && return 0
+	[ -e "$state/alt-drag-binds" ] && return 0
+	[ -e "$state/omarchy-blocks" ] && return 0
+	[ -e "$state/plugin-loaded" ] && return 0
+	[ -e "$state/plugin" ] && return 0
+	return 1
+}
 
 # Omarchy's per-monitor workspace blocks as they were before the session: one line, "eval LUA"
 # (src/session/wsblocks.zig). The restore plan gives them back itself, once the workspaces are on
@@ -129,54 +101,515 @@ give_blocks() {
 	rm -f "$f"
 }
 
-outputs=$(hyprctl -j monitors all 2>/dev/null | jq -r '.[] | select(.name | startswith("RDP-")) | .name') || exit 0
-plan=$state/console-restore
-if [ -z "$outputs" ]; then
-	give_blocks
-	rm -f "$plan"
-	exit 0
-fi
-echo "omastation stopped during a remote session: locking and restoring the monitors" >&2
-hyprctl eval 'hl.exec_cmd("omarchy-system-lock")' >/dev/null
-# Never light the desk unlocked: wait (5 s at most) for Hyprland's lock.
-i=0
-while [ $i -lt 50 ]; do
-	hyprctl -j monitors 2>/dev/null | jq -e 'any(.[]; (.solitaryBlockedBy // []) | index("LOCK"))' >/dev/null && break
-	sleep 0.1
-	i=$((i + 1))
-done
-if [ -s "$plan" ]; then
-	# One IPC command per line; "wait NAME" waits until that monitor is enabled.
-	while IFS= read -r step; do
-		case $step in
-		'wait '*)
-			name=${step#wait }
-			i=0
-			while [ $i -lt 40 ]; do
-				hyprctl -j monitors 2>/dev/null | jq -e --arg n "$name" 'any(.[]; .name == $n)' >/dev/null && break
-				sleep 0.05
-				i=$((i + 1))
-			done
-			# Clients (the lock screen) get their wl_output a little after Hyprland reports the
-			# monitor: removing the RDP output before that leaves the lock screen without a surface.
-			sleep 0.5
-			;;
-		?*) hyprctl "${step%% *}" "${step#* }" >/dev/null 2>&1 ;;
+recover_hyprland() {
+	record=$state/plugin-loaded
+	if [ -f "$record" ]; then
+		IFS= read -r loaded <"$record" || loaded=
+		case $loaded in
+		*[[:space:]]*) ;;
+		/*) hyprctl plugin unload "$loaded" >/dev/null 2>&1 ;;
 		esac
-	done <"$plan"
-	for o in $(hyprctl -j monitors all 2>/dev/null | jq -r '.[] | select(.name | startswith("RDP-")) | .name'); do
-		hyprctl output remove "$o" >/dev/null
+		rm -f "$record"
+	fi
+	for copy in "$state"/plugin/omastation-plugin-*.so; do
+		[ -f "$copy" ] || continue
+		hyprctl plugin unload "$copy" >/dev/null 2>&1
+		rm -f "$copy"
 	done
-	# No reload (it would undo the plan): restore key repeat on other virtual keyboards.
-	for k in $(hyprctl -j devices 2>/dev/null | jq -r '.keyboards[].name | select(startswith("hl-virtual-keyboard"))'); do
-		case $k in *[!A-Za-z0-9_.-]*) continue ;; esac
-		hyprctl eval "hl.device({ name = \"$k\", repeat_rate = $rate, repeat_delay = $delay })" >/dev/null 2>&1
+	hyprctl plugin unload /usr/lib/omastation/omastation-plugin.so >/dev/null 2>&1
+	rate=$(hyprctl -j getoption input:repeat_rate 2>/dev/null | jq -r '.int // 25' 2>/dev/null)
+	case $rate in '' | *[!0-9]*) rate=25 ;; esac
+	delay=$(hyprctl -j getoption input:repeat_delay 2>/dev/null | jq -r '.int // 600' 2>/dev/null)
+	case $delay in '' | *[!0-9]*) delay=600 ;; esac
+	for n in "" -1 -2 -3 -4 -5 -6 -7 -8; do
+		hyprctl eval "hl.device({ name = \"hl-virtual-keyboard-omastation$n\", keybinds = true, repeat_rate = $rate, repeat_delay = $delay })" >/dev/null 2>&1
 	done
-else
-	give_blocks
-	for o in $outputs; do hyprctl output remove "$o" >/dev/null; done
-	hyprctl reload >/dev/null
+
+	binds=$state/alt-drag-binds
+	if [ -f "$binds" ]; then
+		while IFS= read -r keys; do
+			case $keys in
+			*mouse:*) ;;
+			*) continue ;;
+			esac
+			case $keys in
+			*'"'* | *'\'*) continue ;;
+			esac
+			hyprctl eval "hl.unbind(\"$keys\")" >/dev/null 2>&1
+		done <"$binds"
+		rm -f "$binds"
+	fi
+
+	outputs=$(hyprctl -j monitors all 2>/dev/null | jq -r '.[] | select(.name | startswith("RDP-")) | .name') || return 0
+	plan=$state/console-restore
+	if [ -z "$outputs" ]; then
+		give_blocks
+		rm -f "$plan"
+		return 0
+	fi
+	echo "omastation stopped during a remote session: locking and restoring the monitors" >&2
+	hyprctl eval 'hl.exec_cmd("omarchy-system-lock")' >/dev/null
+	i=0
+	while [ $i -lt 50 ]; do
+		hyprctl -j monitors 2>/dev/null | jq -e 'any(.[]; (.solitaryBlockedBy // []) | index("LOCK"))' >/dev/null && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ -s "$plan" ]; then
+		while IFS= read -r step; do
+			case $step in
+			'wait '*)
+				name=${step#wait }
+				i=0
+				while [ $i -lt 40 ]; do
+					hyprctl -j monitors 2>/dev/null | jq -e --arg n "$name" 'any(.[]; .name == $n)' >/dev/null && break
+					sleep 0.05
+					i=$((i + 1))
+				done
+				sleep 0.5
+				;;
+			?*) hyprctl "${step%% *}" "${step#* }" >/dev/null 2>&1 ;;
+			esac
+		done <"$plan"
+		for o in $(hyprctl -j monitors all 2>/dev/null | jq -r '.[] | select(.name | startswith("RDP-")) | .name'); do
+			hyprctl output remove "$o" >/dev/null
+		done
+		for k in $(hyprctl -j devices 2>/dev/null | jq -r '.keyboards[].name | select(startswith("hl-virtual-keyboard"))'); do
+			case $k in *[!A-Za-z0-9_.-]*) continue ;; esac
+			hyprctl eval "hl.device({ name = \"$k\", repeat_rate = $rate, repeat_delay = $delay })" >/dev/null 2>&1
+		done
+	else
+		give_blocks
+		for o in $outputs; do hyprctl output remove "$o" >/dev/null; done
+		hyprctl reload >/dev/null
+	fi
+	rm -f "$plan" "$state/omarchy-blocks"
+	hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "on" }))' >/dev/null
+}
+
+dbus_call() {
+	_svc=$1 _path=$2 _iface=$3 _method=$4
+	shift 4
+	if command -v busctl >/dev/null 2>&1; then
+		busctl --user --timeout=2 call "$_svc" "$_path" "$_iface" "$_method" "$@" 2>/dev/null
+		return $?
+	fi
+	if command -v dbus-send >/dev/null 2>&1; then
+		if [ $# -eq 2 ] && [ "$1" = "s" ]; then
+			dbus-send --session --print-reply=literal --reply-timeout=2000 \
+				--dest="$_svc" "$_path" "$_iface.$_method" "string:$2" 2>/dev/null
+		else
+			dbus-send --session --print-reply=literal --reply-timeout=2000 \
+				--dest="$_svc" "$_path" "$_iface.$_method" 2>/dev/null
+		fi
+		return $?
+	fi
+	return 1
+}
+
+dbus_call_noreply() {
+	_svc=$1 _path=$2 _iface=$3 _method=$4
+	if command -v busctl >/dev/null 2>&1; then
+		busctl --user --timeout=2 --expect-reply=no call "$_svc" "$_path" "$_iface" "$_method" >/dev/null 2>&1
+		return $?
+	fi
+	if command -v dbus-send >/dev/null 2>&1; then
+		dbus-send --session --type=method_call --dest="$_svc" "$_path" "$_iface.$_method" >/dev/null 2>&1
+		return $?
+	fi
+	return 1
+}
+
+kde_kwin_running() {
+	_out=$(dbus_call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.kde.KWin) || return 1
+	case $_out in
+	*'b true'* | *'boolean true'*) return 0 ;;
+	esac
+	return 1
+}
+
+kde_is_locked() {
+	_out=$(dbus_call org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver GetActive) || return 1
+	case $_out in
+	*'b true'* | *'boolean true'*) return 0 ;;
+	esac
+	return 1
+}
+
+has_kde() {
+	[ -e "$state/kde-console-restore.json" ] && return 0
+	[ -e "$state/kde-alt-drag" ] && return 0
+	[ -e "$state/kde-kbd-restore" ] && return 0
+	[ -e "$state/kde-repeat-restore" ] && return 0
+	for _f in "$state"/kwin-bridge-*.js; do
+		[ -e "$_f" ] && return 0
+	done
+	kde_kwin_running && return 0
+	return 1
+}
+
+kde_atomic_replace() {
+	_tmp=$1 _tgt=$2
+	if [ -e "$_tgt" ]; then
+		chmod --reference="$_tgt" "$_tmp" 2>/dev/null || chmod 0600 "$_tmp" 2>/dev/null || true
+	else
+		chmod 0600 "$_tmp" 2>/dev/null || true
+	fi
+	mv -f "$_tmp" "$_tgt"
+}
+
+kde_ini_remove() {
+	INI_GROUP=$1 INI_KEY=$2 awk '
+	BEGIN {
+		want = ENVIRON["INI_GROUP"]
+		key = ENVIRON["INI_KEY"]
+		cur = ""
+	}
+	{
+		raw = $0
+		line = raw
+		sub(/\r$/, "", line)
+		t = line
+		gsub(/^[ \t]+|[ \t]+$/, "", t)
+		if (length(t) >= 2 && substr(t, 1, 1) == "[" && substr(t, length(t), 1) == "]") {
+			cur = substr(t, 2, length(t) - 2)
+			print raw
+			next
+		}
+		if (cur == want && t != "" && substr(t, 1, 1) != "#" && substr(t, 1, 1) != ";" && substr(t, 1, 1) != "[") {
+			eq = index(line, "=")
+			if (eq > 0) {
+				k = substr(line, 1, eq - 1)
+				gsub(/^[ \t]+|[ \t]+$/, "", k)
+				if (k == key) next
+			}
+		}
+		print raw
+	}
+	' "$3"
+}
+
+kde_ini_only_empty_group() {
+	INI_GROUP=$1 awk '
+	BEGIN {
+		want = "[" ENVIRON["INI_GROUP"] "]"
+		only = 1
+	}
+	{
+		t = $0
+		gsub(/^[ \t\r]+|[ \t\r]+$/, "", t)
+		if (t != "" && t != want) only = 0
+	}
+	END { exit !only }
+	' "$2"
+}
+
+kde_ini_set() {
+	INI_GROUP=$1 INI_KEY=$2 INI_VAL=$3 awk '
+	BEGIN {
+		want = ENVIRON["INI_GROUP"]
+		key = ENVIRON["INI_KEY"]
+		val = ENVIRON["INI_VAL"]
+		cur = ""
+		n = 0
+		last_match = 0
+		group_found = (want == "" ? 1 : 0)
+		group_insert_after = 0
+		group_indent = ""
+		cr = ""
+		eol_detected = 0
+	}
+	{
+		n++
+		lines[n] = $0
+		raw = $0
+		if (!eol_detected) {
+			cr = (raw ~ /\r$/) ? "\r" : ""
+			eol_detected = 1
+		}
+		line = raw
+		sub(/\r$/, "", line)
+		t = line
+		gsub(/^[ \t]+|[ \t]+$/, "", t)
+		if (length(t) >= 2 && substr(t, 1, 1) == "[" && substr(t, length(t), 1) == "]") {
+			cur = substr(t, 2, length(t) - 2)
+			if (cur == want) {
+				group_found = 1
+				group_insert_after = n
+				group_indent = ""
+			}
+			next
+		}
+		if (cur != want) next
+		if (t != "" && substr(t, 1, 1) != "#" && substr(t, 1, 1) != ";" && substr(t, 1, 1) != "[") {
+			eq = index(line, "=")
+			if (eq > 0) {
+				raw_k = substr(line, 1, eq - 1)
+				k = raw_k
+				gsub(/^[ \t]+|[ \t]+$/, "", k)
+				if (k != "") {
+					ind = raw_k
+					sub(/[^ \t].*$/, "", ind)
+					group_insert_after = n
+					group_indent = ind
+					if (k == key) last_match = n
+				}
+			}
+		}
+	}
+	END {
+		if (last_match > 0) {
+			cur = ""
+			for (i = 1; i <= n; i++) {
+				raw = lines[i]
+				line_cr = (raw ~ /\r$/) ? "\r" : ""
+				line = raw
+				sub(/\r$/, "", line)
+				t = line
+				gsub(/^[ \t]+|[ \t]+$/, "", t)
+				if (length(t) >= 2 && substr(t, 1, 1) == "[" && substr(t, length(t), 1) == "]") {
+					cur = substr(t, 2, length(t) - 2)
+					print raw
+					continue
+				}
+				if (cur == want && t != "" && substr(t, 1, 1) != "#" && substr(t, 1, 1) != ";" && substr(t, 1, 1) != "[") {
+					eq = index(line, "=")
+					if (eq > 0) {
+						raw_k = substr(line, 1, eq - 1)
+						k = raw_k
+						gsub(/^[ \t]+|[ \t]+$/, "", k)
+						if (k == key) {
+							if (i == last_match) {
+								ind = raw_k
+								sub(/[^ \t].*$/, "", ind)
+								print ind key "=" val line_cr
+							}
+							continue
+						}
+					}
+				}
+				print raw
+			}
+			exit 0
+		}
+		if (group_found) {
+			for (i = 1; i <= group_insert_after; i++) print lines[i]
+			print group_indent key "=" val cr
+			for (i = group_insert_after + 1; i <= n; i++) print lines[i]
+			exit 0
+		}
+		for (i = 1; i <= n; i++) print lines[i]
+		if (n > 0) {
+			last_line = lines[n]
+			sub(/\r$/, "", last_line)
+			if (last_line != "") print cr
+		}
+		print "[" want "]" cr
+		print key "=" val cr
+	}
+	' "$4"
+}
+
+kde_restore_key_backup() {
+	_bak=$1 _tgt=$2 _grp=$3 _key=$4
+	[ -f "$_bak" ] || return 1
+	[ -n "$_tgt" ] || return 1
+	_hdr13=$(head -c 13 "$_bak" 2>/dev/null; printf x)
+	_hdr7=$(head -c 7 "$_bak" 2>/dev/null; printf x)
+	_hdr6=$(head -c 6 "$_bak" 2>/dev/null; printf x)
+
+	if [ "$_hdr13" = "ABSENT_FILE${nl}x" ]; then
+		if [ -f "$_tgt" ]; then
+			_dir=$(dirname "$_tgt")
+			_tmp=$(mktemp "$_dir/.omastation-recover.XXXXXX") || return 1
+			if kde_ini_remove "$_grp" "$_key" "$_tgt" >"$_tmp"; then
+				if kde_ini_only_empty_group "$_grp" "$_tmp"; then
+					rm -f "$_tmp" "$_tgt"
+				elif ! kde_atomic_replace "$_tmp" "$_tgt"; then
+					rm -f "$_tmp"
+					return 1
+				fi
+			else
+				rm -f "$_tmp"
+				return 1
+			fi
+		fi
+		rm -f "$_bak"
+		return 0
+	fi
+
+	if [ "$_hdr7" = "UNSET${nl}x" ]; then
+		if [ -f "$_tgt" ]; then
+			_dir=$(dirname "$_tgt")
+			_tmp=$(mktemp "$_dir/.omastation-recover.XXXXXX") || return 1
+			if kde_ini_remove "$_grp" "$_key" "$_tgt" >"$_tmp" && kde_atomic_replace "$_tmp" "$_tgt"; then
+				:
+			else
+				rm -f "$_tmp"
+				return 1
+			fi
+		fi
+		rm -f "$_bak"
+		return 0
+	fi
+
+	if [ "$_hdr6" = "VALUE=x" ]; then
+		_val=$(tail -c +7 "$_bak" 2>/dev/null | awk '{ s = (NR == 1 ? $0 : s "\n" $0) } END { sub(/[\r\n]+$/, "", s); printf "%s", s }')
+		_dir=$(dirname "$_tgt")
+		mkdir -p "$_dir" 2>/dev/null || return 1
+		_tmp=$(mktemp "$_dir/.omastation-recover.XXXXXX") || return 1
+		_src=$_tgt
+		[ -f "$_src" ] || _src=/dev/null
+		if kde_ini_set "$_grp" "$_key" "$_val" "$_src" >"$_tmp" && kde_atomic_replace "$_tmp" "$_tgt"; then
+			rm -f "$_bak"
+			return 0
+		fi
+		rm -f "$_tmp"
+		return 1
+	fi
+
+	echo "omastation: ignoring unrecognized KDE backup format in $_bak" >&2
+	rm -f "$_bak"
+	return 1
+}
+
+kde_restore_full_backup() {
+	_bak=$1 _tgt=$2
+	[ -f "$_bak" ] || return 1
+	[ -n "$_tgt" ] || return 1
+	_hdr8=$(head -c 8 "$_bak" 2>/dev/null; printf x)
+
+	if [ "$_hdr8" = "ABSENT${nl}x" ]; then
+		rm -f "$_tgt" "$_bak"
+		return 0
+	fi
+
+	if [ "$_hdr8" = "PRESENT${nl}x" ]; then
+		_dir=$(dirname "$_tgt")
+		mkdir -p "$_dir" 2>/dev/null || return 1
+		_tmp=$(mktemp "$_dir/.omastation-recover.XXXXXX") || return 1
+		if tail -c +9 "$_bak" >"$_tmp" 2>/dev/null && kde_atomic_replace "$_tmp" "$_tgt"; then
+			rm -f "$_bak"
+			return 0
+		fi
+		rm -f "$_tmp"
+		return 1
+	fi
+
+	echo "omastation: ignoring unrecognized KDE backup format in $_bak" >&2
+	rm -f "$_bak"
+	return 1
+}
+
+recover_kde() {
+	dbus_call org.kde.KWin /Scripting org.kde.kwin.Scripting unloadScript s omastation_bridge >/dev/null || true
+	for _script in "$state"/kwin-bridge-*.js; do
+		[ -f "$_script" ] && rm -f "$_script"
+	done
+
+	kde_reconfigure=0
+	if [ -n "$cfgdir" ]; then
+		if [ -f "$state/kde-alt-drag" ] &&
+			kde_restore_key_backup "$state/kde-alt-drag" "$cfgdir/kwinrc" MouseBindings CommandAllKey; then
+			kde_reconfigure=1
+		fi
+		if [ -f "$state/kde-kbd-restore" ] &&
+			kde_restore_full_backup "$state/kde-kbd-restore" "$cfgdir/kxkbrc"; then
+			kde_reconfigure=1
+		fi
+		if [ -f "$state/kde-repeat-restore" ] &&
+			kde_restore_key_backup "$state/kde-repeat-restore" "$cfgdir/kcminputrc" Keyboard KeyRepeat; then
+			kde_reconfigure=1
+		fi
+	fi
+	if [ $kde_reconfigure -eq 1 ]; then
+		dbus_call_noreply org.kde.KWin /KWin org.kde.KWin reconfigure || true
+	fi
+
+	kde_plan=$state/kde-console-restore.json
+	if [ ! -f "$kde_plan" ]; then
+		return 0
+	fi
+	echo "omastation stopped during a KDE remote session: locking and restoring the monitors" >&2
+	locked=0
+	if kde_is_locked; then
+		locked=1
+	else
+		dbus_call org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver Lock >/dev/null ||
+			loginctl lock-session >/dev/null 2>&1 || true
+		i=0
+		while [ $i -lt 50 ]; do
+			if kde_is_locked; then
+				locked=1
+				break
+			fi
+			if [ $i -eq 25 ]; then
+				loginctl lock-session >/dev/null 2>&1 || true
+			fi
+			sleep 0.1
+			i=$((i + 1))
+		done
+	fi
+
+	if [ $locked -ne 1 ]; then
+		echo "omastation: KDE session lock not confirmed within 5 s; refusing to light physical monitors unlocked (keeping $kde_plan)" >&2
+		return 0
+	fi
+
+	restored=0
+	omastation_bin=
+	if [ -n "${OMASTATION_BIN:-}" ] && [ -x "$OMASTATION_BIN" ]; then
+		omastation_bin=$OMASTATION_BIN
+	elif [ -x /usr/bin/omastation ]; then
+		omastation_bin=/usr/bin/omastation
+	elif command -v omastation >/dev/null 2>&1; then
+		omastation_bin=$(command -v omastation)
+	fi
+
+	if [ -n "$omastation_bin" ] && "$omastation_bin" kde-recover-outputs "$kde_plan" >/dev/null 2>&1; then
+		restored=1
+	elif command -v kscreen-doctor >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+		phys=$(jq -r '
+			(.outputs // [])
+			| map(select((.name // "") != "" and ((.name | startswith("RDP-")) | not) and ((.name | startswith("Virtual-RDP-")) | not)))
+			| (map(select(.enabled == true)) as $on | if ($on | length) > 0 then $on else . end)
+			| .[].name
+		' "$kde_plan" 2>/dev/null)
+		set --
+		_old_ifs=$IFS
+		IFS=$nl
+		set -f
+		for _out in $phys; do
+			case $_out in
+			'' | *[!A-Za-z0-9_.-]*) continue ;;
+			esac
+			set -- "$@" "output.$_out.enable"
+		done
+		set +f
+		IFS=$_old_ifs
+		if [ $# -gt 0 ]; then
+			if kscreen-doctor "$@" >/dev/null 2>&1; then
+				restored=1
+			else
+				echo "omastation: kscreen-doctor fallback failed to restore KDE physical outputs" >&2
+			fi
+		elif jq -e '(.outputs | type == "array") and (.outputs | length == 0)' "$kde_plan" >/dev/null 2>&1; then
+			restored=1
+		fi
+	else
+		echo "omastation: unable to restore KDE physical outputs (omastation kde-recover-outputs failed and kscreen-doctor not available)" >&2
+	fi
+
+	if [ $restored -eq 1 ]; then
+		rm -f "$kde_plan"
+	fi
+}
+
+recover_shared
+if has_hyprland; then
+	recover_hyprland
 fi
-rm -f "$plan" "$state/omarchy-blocks"
-hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "on" }))' >/dev/null
+if has_kde; then
+	recover_kde
+fi
 exit 0

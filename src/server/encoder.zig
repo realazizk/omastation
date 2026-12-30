@@ -6,6 +6,7 @@ const bytes = @import("../core/bytes.zig");
 const gfx = @import("../proto/gfx.zig");
 const planar = @import("../codec/planar.zig");
 const workers = @import("../codec/workers.zig");
+const wl_capture = @import("../wl/capture.zig");
 
 const log = std.log.scoped(.enc);
 
@@ -441,6 +442,123 @@ pub const Encoder = struct {
     /// The client lost its picture; the next frame is sent whole.
     pub fn invalidate(e: *Encoder) void {
         e.valid = false;
+    }
+
+    pub fn diffDamaged(e: *Encoder, pixels: []const u8, stride: usize, damage: []const wl_capture.Rect) !usize {
+        if (!e.valid or damage.len == 0) return e.diff(pixels, stride);
+        const w_i32: i32 = @intCast(e.width);
+        const h_i32: i32 = @intCast(e.height);
+        for (damage) |r| {
+            if (r.x <= 0 and r.y <= 0 and r.x + r.width >= w_i32 and r.y + r.height >= h_i32) {
+                return e.diff(pixels, stride);
+            }
+        }
+        const tiles_x = tilesFor(e.width);
+        const tiles_y = tilesFor(e.height);
+        var damaged_tiles: u64 = 0;
+        const total_tiles: u64 = @as(u64, tiles_x) * tiles_y;
+        for (damage) |r| {
+            if (r.width <= 0 or r.height <= 0) continue;
+            const x0: u32 = @intCast(std.math.clamp(r.x, 0, w_i32));
+            const y0: u32 = @intCast(std.math.clamp(r.y, 0, h_i32));
+            const x1: u32 = @intCast(std.math.clamp(r.x + r.width, 0, w_i32));
+            const y1: u32 = @intCast(std.math.clamp(r.y + r.height, 0, h_i32));
+            if (x1 <= x0 or y1 <= y0) continue;
+            const tx0 = x0 / tile;
+            const tx1 = (x1 + tile - 1) / tile;
+            const ty0 = y0 / tile;
+            const ty1 = (y1 + tile - 1) / tile;
+            damaged_tiles += @as(u64, tx1 - tx0) * (ty1 - ty0);
+            if (damaged_tiles * 2 >= total_tiles) return e.diff(pixels, stride);
+        }
+
+        e.rects.clearRetainingCapacity();
+        e.tight.clearRetainingCapacity();
+        const per = runsPerRow(e.width);
+        try e.rects.ensureTotalCapacity(e.gpa, per * tiles_y);
+        try e.tight.ensureTotalCapacity(e.gpa, per * tiles_y);
+
+        var ty: u32 = 0;
+        while (ty < tiles_y) : (ty += 1) {
+            const ry0: i32 = @intCast(ty * tile);
+            const ry1: i32 = @intCast(@min(e.height, (ty + 1) * tile));
+            var min_tx: u32 = tiles_x;
+            var max_tx: u32 = 0;
+            for (damage) |r| {
+                if (r.width <= 0 or r.height <= 0) continue;
+                if (r.y >= ry1 or r.y + r.height <= ry0) continue;
+                const rx0: u32 = @intCast(std.math.clamp(r.x, 0, w_i32));
+                const rx1: u32 = @intCast(std.math.clamp(r.x + r.width, 0, w_i32));
+                if (rx1 <= rx0) continue;
+                min_tx = @min(min_tx, rx0 / tile);
+                max_tx = @max(max_tx, (rx1 + tile - 1) / tile);
+            }
+            if (min_tx >= max_tx) continue;
+
+            const y0 = ty * tile;
+            const th = @min(tile, e.height - y0);
+            const runs = e.row_runs[ty * per ..][0..per];
+            var count: u32 = 0;
+            var run_start: ?u32 = null;
+            var run_box: gfx.Rect16 = undefined;
+            var tx: u32 = min_tx;
+            while (tx <= max_tx) : (tx += 1) {
+                const box: ?gfx.Rect16 = if (tx == max_tx or !tileIntersectsDamage(tx, y0, th, e.width, damage))
+                    null
+                else blk: {
+                    const top = e.firstChangedRowTile(pixels, stride, tx * tile, y0, th);
+                    break :blk e.changedBox(pixels, stride, tx * tile, y0, th, top);
+                };
+                if (box) |b| {
+                    run_box = if (run_start == null) b else union16(run_box, b);
+                    if (run_start == null) run_start = tx;
+                    continue;
+                }
+                const start = run_start orelse continue;
+                run_start = null;
+                const x0 = start * tile;
+                const x1 = @min(tx * tile, e.width);
+                runs[count] = .{
+                    .rect = .{ .left = @intCast(x0), .top = @intCast(y0), .right = @intCast(x1), .bottom = @intCast(y0 + th) },
+                    .tight = run_box,
+                };
+                e.copyToShadow(pixels, stride, x0, run_box.top, x1 - x0, run_box.bottom - run_box.top);
+                count += 1;
+            }
+            for (runs[0..count]) |r| {
+                e.rects.appendAssumeCapacity(r.rect);
+                e.tight.appendAssumeCapacity(r.tight);
+            }
+        }
+        e.stale.unsetAll();
+        return e.rects.items.len;
+    }
+
+    fn tileIntersectsDamage(tx: u32, y0: u32, th: u32, width: u32, damage: []const wl_capture.Rect) bool {
+        const tx0: i32 = @intCast(tx * tile);
+        const tx1: i32 = @intCast(@min(width, (tx + 1) * tile));
+        const ty0: i32 = @intCast(y0);
+        const ty1: i32 = @intCast(y0 + th);
+        for (damage) |r| {
+            if (r.width <= 0 or r.height <= 0) continue;
+            if (r.x < tx1 and r.x + r.width > tx0 and r.y < ty1 and r.y + r.height > ty0) return true;
+        }
+        return false;
+    }
+
+    fn firstChangedRowTile(e: *const Encoder, pixels: []const u8, stride: usize, x0: u32, y0: u32, th: u32) u8 {
+        const tw = @min(tile, e.width - x0);
+        const sstride = @as(usize, e.width) * 4;
+        const off = @as(usize, x0) * 4;
+        const len = @as(usize, tw) * 4;
+        for (0..th) |r| {
+            const y = @as(usize, y0) + r;
+            const a = pixels[y * stride + off ..][0..len];
+            const b = e.shadow[y * sstride + off ..][0..len];
+            const differ = if (tw == tile) differs(a[0 .. tile * 4], b[0 .. tile * 4]) else !std.mem.eql(u8, a, b);
+            if (differ) return @intCast(r);
+        }
+        return unchanged;
     }
 
     /// Copies the parts of `pixels` (BGRX) that differ from the shadow into it and lists them in
@@ -1248,4 +1366,43 @@ test "owed tiles join the next frame's changes, supersede lossy, and go with a w
     e.oweAll();
     try e.reset(640, 480);
     try std.testing.expect(!e.hasOwed());
+}
+
+test "diffDamaged matches diff bit-for-bit on sparse, multi-rect, clipped, and invalidated frames" {
+    const gpa = std.testing.allocator;
+    const w: u32 = 300;
+    const h: u32 = 150;
+    const stride: usize = w * 4;
+    const px = try testFrame(gpa, w, h, stride);
+    defer gpa.free(px);
+
+    var a = Encoder.init(gpa);
+    defer a.deinit();
+    var b = Encoder.init(gpa);
+    defer b.deinit();
+    try a.reset(w, h);
+    try b.reset(w, h);
+
+    const small = [_]wl_capture.Rect{.{ .x = 10, .y = 10, .width = 20, .height = 20 }};
+    try std.testing.expectEqual(try a.diff(px, stride), try b.diffDamaged(px, stride, &small));
+    try std.testing.expectEqualSlices(u8, a.shadow, b.shadow);
+
+    try std.testing.expectEqual(@as(usize, 0), try b.diffDamaged(px, stride, &small));
+
+    px[12 * stride + 14 * 4] ^= 0xFF;
+    px[15 * stride + 270 * 4 + 1] ^= 0x77;
+    px[149 * stride + 299 * 4 + 2] ^= 0x33;
+    const dmg = [_]wl_capture.Rect{
+        .{ .x = 10, .y = 10, .width = 16, .height = 16 },
+        .{ .x = 260, .y = 10, .width = 20, .height = 16 },
+        .{ .x = 290, .y = 140, .width = 50, .height = 50 },
+    };
+    const na = try a.diff(px, stride);
+    const nb = try b.diffDamaged(px, stride, &dmg);
+    try std.testing.expectEqual(na, nb);
+    try std.testing.expectEqualSlices(gfx.Rect16, a.rects.items, b.rects.items);
+    try std.testing.expectEqualSlices(gfx.Rect16, a.tight.items, b.tight.items);
+    try std.testing.expectEqualSlices(u8, a.shadow, b.shadow);
+
+    try std.testing.expectEqual(@as(usize, 0), try b.diffDamaged(px, stride, &dmg));
 }
